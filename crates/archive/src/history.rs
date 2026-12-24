@@ -1,9 +1,11 @@
 //! The listening history: every play made here and the ones a provider reports with their times,
 //! kept in `state.sqlite` under the account they belong to. A cover is kept without the sign-in it
-//! may carry.
+//! may carry. A listener signed in to a Sonora account has one history across all of those.
+
+mod account;
 
 use std::sync::{Arc, Once};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use logic::history::LOCAL_LIMIT;
@@ -12,15 +14,19 @@ use music::{ArtistRef, ItemId, Plays, Track, TrackId};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params, params_from_iter};
 use storage::Database;
+use wire::SAME_PLAY_MS;
+
+use account::{Change, following, hear, note};
+
+pub use account::{ELSEWHERE, Outgoing};
 
 /// Every column of `plays`, in the order a [`Row`] holds them.
 const COLUMNS: &str = "scope, provider, track_id, played_at, name, playable, artists, \
                        artist_refs, album, album_id, cover, duration_ms, explicit";
 
 const COLUMN_COUNT: usize = 13;
-/// How far apart two plays of one track may lie and still be one play, in milliseconds. A
-/// provider times a play made here by when it heard of it, a moment after the log did.
-const SAME_PLAY_MS: i64 = 5 * 60 * 1_000;
+/// The provider of the listener's own files.
+const LOCAL: &str = "local";
 
 /// One `plays` row as stored, column by column, so a removed play goes back exactly as it was.
 pub type Row = Vec<Value>;
@@ -59,8 +65,40 @@ impl Store {
 
     /// Writes down a play made here, `played_at` in milliseconds, and trims the log.
     pub fn save(&self, scope: &str, provider: &str, track: &Track, played_at: i64) -> Result<()> {
-        self.insert(&self.open()?, scope, provider, track, played_at)?;
+        let connection = self.open()?;
+        if self.insert(&connection, scope, provider, track, played_at)?
+            && let Some(id) = &track.id
+        {
+            note(
+                &connection,
+                Change::Played,
+                provider,
+                &id.to_string(),
+                played_at,
+            )?;
+        }
         self.prune(scope)
+    }
+
+    /// Writes down how long a play made here was heard so far and whether that makes it a listen.
+    pub fn heard(
+        &self,
+        provider: &str,
+        id: &TrackId,
+        played_at: i64,
+        heard: Duration,
+        counted: bool,
+    ) -> Result<()> {
+        let connection = self.open()?;
+        let id = id.to_string();
+        let heard = heard.as_millis().min(i64::MAX as u128) as i64;
+        hear(&connection, provider, &id, played_at, Some(heard), counted)?;
+        note(&connection, Change::Played, provider, &id, played_at)
+    }
+
+    /// Whether the log follows a Sonora account.
+    pub fn follows(&self) -> Result<bool> {
+        following(&self.open()?)
     }
 
     /// The newest play of `provider` in the log whose cover cannot be signed, as after the account
@@ -104,11 +142,10 @@ impl Store {
             .context("cannot start keeping plays")?;
         let cleared: i64 = transaction
             .query_row(
-                "SELECT cleared_at FROM play_horizons WHERE scope = ?",
-                params![scope],
-                |row| row.get(0),
+                "SELECT MAX(cleared_at) FROM play_horizons WHERE scope IN (?, ?)",
+                params![scope, ELSEWHERE],
+                |row| row.get::<_, Option<i64>>(0),
             )
-            .optional()
             .context("cannot read when the history was cleared")?
             .unwrap_or(i64::MIN);
         let mut kept = Vec::new();
@@ -123,6 +160,9 @@ impl Store {
                 continue;
             }
             if self.insert(&transaction, scope, provider, track, played_at)? {
+                // a provider remembers what was really listened to
+                hear(&transaction, provider, &track_id, played_at, None, true)?;
+                note(&transaction, Change::Played, provider, &track_id, played_at)?;
                 kept.push(track.clone());
             }
         }
@@ -225,25 +265,33 @@ impl Store {
 
     /// Deletes the plays of `track` in the second the list shows for it, and returns the rows
     /// it deleted. They are remembered as removed, so a provider still reporting them cannot
-    /// bring them back.
+    /// bring them back. Following an account it deletes them wherever they were made, and finds one
+    /// of another provider, which the list shows without an id, by its names.
     fn take(&self, scope: &str, track: &Track) -> Result<Vec<Row>> {
-        let (Some(track_id), Some(played_at)) =
-            (track.id.as_ref().map(TrackId::to_string), track.added_at)
-        else {
+        const MEANT: &str =
+            "(scope = ?1 OR ?2) AND (track_id = ?3 OR (?3 IS NULL AND name = ?4 AND artists = ?5))
+             AND played_at >= ?6 AND played_at < ?7";
+        let Some(played_at) = track.added_at else {
             return Ok(Vec::new());
         };
         let played_at = played_at.saturating_mul(1_000);
-        let window = params![scope, track_id, played_at, played_at.saturating_add(1_000)];
         let mut connection = self.open()?;
         let transaction = connection
             .transaction()
             .context("cannot start removing a play")?;
+        let anywhere = following(&transaction)?;
+        let window = params![
+            scope,
+            anywhere,
+            track.id.as_ref().map(TrackId::to_string),
+            track.name,
+            track.artists,
+            played_at,
+            played_at.saturating_add(1_000)
+        ];
         let rows = {
             let mut query = transaction
-                .prepare(&format!(
-                    "SELECT {COLUMNS} FROM plays
-                     WHERE scope = ? AND track_id = ? AND played_at >= ? AND played_at < ?"
-                ))
+                .prepare(&format!("SELECT {COLUMNS} FROM plays WHERE {MEANT}"))
                 .context("cannot prepare a play read")?;
             query
                 .query_map(window, |row| {
@@ -255,20 +303,20 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .context("cannot decode a play")?
         };
+        for row in &rows {
+            note_row(&transaction, Change::Removed, row)?;
+        }
         transaction
             .execute(
-                "INSERT OR IGNORE INTO forgotten_plays (scope, provider, track_id, played_at)
-                 SELECT scope, provider, track_id, played_at FROM plays
-                 WHERE scope = ? AND track_id = ? AND played_at >= ? AND played_at < ?",
+                &format!(
+                    "INSERT OR IGNORE INTO forgotten_plays (scope, provider, track_id, played_at)
+                     SELECT scope, provider, track_id, played_at FROM plays WHERE {MEANT}"
+                ),
                 window,
             )
             .context("cannot remember a removed play")?;
         transaction
-            .execute(
-                "DELETE FROM plays
-                 WHERE scope = ? AND track_id = ? AND played_at >= ? AND played_at < ?",
-                window,
-            )
+            .execute(&format!("DELETE FROM plays WHERE {MEANT}"), window)
             .context("cannot remove a play")?;
         transaction.commit().context("cannot remove a play")?;
         Ok(rows)
@@ -295,18 +343,26 @@ impl Store {
                     params_from_iter(&row[..4]),
                 )
                 .context("cannot restore a play")?;
+            // a play removed before the server ever heard of it has to be told as well
+            note_row(&transaction, Change::Restored, row)?;
+            note_row(&transaction, Change::Played, row)?;
         }
         transaction.commit().context("cannot restore plays")?;
         Ok(())
     }
 
-    /// Deletes every play of the account and notes when, so a provider still reporting older
-    /// plays cannot bring them back.
+    /// Deletes every play of the scope and notes when, so a provider still reporting older plays
+    /// cannot bring them back. A log that follows an account has one history, so all of it goes.
     fn wipe(&self, scope: &str) -> Result<()> {
         let mut connection = self.open()?;
         let transaction = connection
             .transaction()
             .context("cannot start clearing listening history")?;
+        let until = now();
+        if following(&transaction)? {
+            account::wipe(&transaction, until)?;
+            note(&transaction, Change::Cleared, "", "", until)?;
+        }
         transaction
             .execute("DELETE FROM plays WHERE scope = ?", params![scope])
             .context("cannot clear listening history")?;
@@ -320,7 +376,7 @@ impl Store {
             .execute(
                 "INSERT INTO play_horizons (scope, cleared_at) VALUES (?1, ?2)
                  ON CONFLICT (scope) DO UPDATE SET cleared_at = excluded.cleared_at",
-                params![scope, now()],
+                params![scope, until],
             )
             .context("cannot note when the history was cleared")?;
         transaction
@@ -328,39 +384,50 @@ impl Store {
             .context("cannot clear listening history")
     }
 
-    /// The plays of the account, newest first, each with the second it was played at in `added_at`.
-    pub fn load(&self, scope: &str) -> Result<Vec<Track>> {
+    /// The plays of the scope, newest first, each with the second it was played at in `added_at`. A
+    /// log that follows an account answers with the plays of every scope. Only `provider`, the one
+    /// signed in, can play its own, so a play of any other comes without an id and as unplayable.
+    pub fn load(&self, scope: &str, provider: Option<&str>) -> Result<Vec<Track>> {
         let connection = self.open()?;
+        let everywhere = following(&connection)?;
         let mut query = connection
             .prepare(
                 "SELECT track_id, played_at, name, playable, artists, artist_refs, album,
                         album_id, cover, duration_ms, explicit, provider
                  FROM plays
-                 WHERE scope = ?
+                 WHERE ?2 OR scope = ?1
                  ORDER BY played_at DESC
-                 LIMIT ?",
+                 LIMIT ?3",
             )
             .context("cannot prepare listening history read")?;
         let rows = query
-            .query_map(params![scope, LOCAL_LIMIT as i64], |row| {
+            .query_map(params![scope, everywhere, LOCAL_LIMIT as i64], |row| {
                 let refs = row.get_ref(5)?.as_str()?;
                 let artist_refs: Arc<[ArtistRef]> = serde_json::from_str(refs).unwrap_or_default();
                 let played_at: i64 = row.get(1)?;
                 let duration: i64 = row.get(9)?;
                 let cover: Option<String> = row.get(8)?;
-                let provider: String = row.get(11)?;
+                let owner: String = row.get(11)?;
+                let id = TrackId::from(row.get::<_, String>(0)?);
+                let ours = !everywhere || id.is_local() || Some(owner.as_str()) == provider;
                 Ok(Track {
-                    id: Some(TrackId::from(row.get::<_, String>(0)?)),
+                    id: ours.then_some(id),
                     name: row.get(2)?,
-                    playable: row.get(3)?,
+                    playable: ours && row.get(3)?,
                     artists: row.get(4)?,
-                    artist_refs,
+                    artist_refs: match ours {
+                        true => artist_refs,
+                        false => nameless(&artist_refs),
+                    },
                     album: row.get(6)?,
-                    album_id: row.get::<_, Option<String>>(7)?.map(|id| ItemId::read(&id)),
+                    album_id: row
+                        .get::<_, Option<String>>(7)?
+                        .filter(|_| ours)
+                        .map(|id| ItemId::read(&id)),
                     cover: cover
-                        .and_then(|cover| self.covers.signed(&provider, &cover))
+                        .and_then(|cover| self.covers.signed(&owner, &cover))
                         .map(Arc::from),
-                    duration: std::time::Duration::from_millis(duration.max(0) as u64),
+                    duration: Duration::from_millis(duration.max(0) as u64),
                     added_at: Some(played_at / 1_000),
                     explicit: row.get(10)?,
                     ..Default::default()
@@ -443,8 +510,34 @@ fn strip(connection: &mut Connection) -> Result<()> {
     transaction.commit().context("cannot clean covers")
 }
 
+/// Credits without the pages they lead to, which are another provider's.
+fn nameless(artists: &[ArtistRef]) -> Arc<[ArtistRef]> {
+    artists
+        .iter()
+        .map(|artist| ArtistRef {
+            name: artist.name.clone(),
+            ..ArtistRef::default()
+        })
+        .collect()
+}
+
+/// Notes a change of a whole row for the account.
+fn note_row(connection: &Connection, change: Change, row: &Row) -> Result<()> {
+    match &row[..] {
+        [
+            _,
+            Value::Text(provider),
+            Value::Text(track_id),
+            Value::Integer(played_at),
+            ..,
+        ] => note(connection, change, provider, track_id, *played_at),
+        _ => Ok(()),
+    }
+}
+
 /// Whether the log holds a play of the track within [`SAME_PLAY_MS`] of `played_at`, or held
-/// one there that was removed.
+/// one there that was removed. A play made on another device counts, since the provider tells of it
+/// here as well.
 fn known(
     connection: &Connection,
     scope: &str,
@@ -458,16 +551,17 @@ fn known(
         track_id,
         played_at.saturating_sub(SAME_PLAY_MS),
         played_at.saturating_add(SAME_PLAY_MS),
+        ELSEWHERE,
     ];
     connection
         .prepare_cached(
             "SELECT EXISTS (
                  SELECT 1 FROM plays
-                 WHERE scope = ?1 AND provider = ?2 AND track_id = ?3
+                 WHERE scope IN (?1, ?6) AND provider = ?2 AND track_id = ?3
                    AND played_at BETWEEN ?4 AND ?5
              ) OR EXISTS (
                  SELECT 1 FROM forgotten_plays
-                 WHERE scope = ?1 AND provider = ?2 AND track_id = ?3
+                 WHERE scope IN (?1, ?6) AND provider = ?2 AND track_id = ?3
                    AND played_at BETWEEN ?4 AND ?5
              )",
         )
@@ -509,7 +603,7 @@ mod tests {
     }
 
     fn shown(store: &Store) -> Option<Arc<str>> {
-        store.load(SCOPE).unwrap().remove(0).cover
+        store.load(SCOPE, Some("subsonic")).unwrap().remove(0).cover
     }
 
     #[test]
@@ -548,5 +642,225 @@ mod tests {
         let store = Store::new(database, Arc::new(Covers::in_memory()));
         assert_eq!(stored(&store), blank(SIGNED));
         assert_eq!(shown(&store), None);
+    }
+
+    mod following_an_account {
+        use wire::{History, PlayKey, Synced};
+
+        use super::*;
+
+        const HOUR: i64 = 60 * 60 * 1_000;
+
+        /// A log of its own, as each device has one.
+        fn device() -> (tempfile::TempDir, Store) {
+            let folder = tempfile::tempdir().unwrap();
+            let database = Database::at(folder.path().join("state.sqlite"));
+            let store = Store::new(database, Arc::new(Covers::in_memory()));
+            (folder, store)
+        }
+
+        fn track(id: &str) -> Track {
+            Track {
+                id: Some(TrackId::from(id)),
+                name: format!("Song {id}"),
+                playable: true,
+                artists: "Ada, Bob".into(),
+                duration: Duration::from_secs(200),
+                ..Default::default()
+            }
+        }
+
+        /// Hands what waits in the log to a server that takes it and answers with `history`.
+        fn exchange(store: &Store, history: History) -> (History, bool) {
+            let sent = store.outgoing().unwrap().unwrap();
+            let answer = Synced {
+                seq: 7,
+                more: false,
+                history,
+            };
+            let changed = store.take_in(&sent, &answer).unwrap();
+            assert_eq!(store.outgoing().unwrap().unwrap().asked.since, 7);
+            (sent.asked.history, changed)
+        }
+
+        fn names(store: &Store, provider: Option<&str>) -> Vec<(String, bool)> {
+            store
+                .load("spotify:ada", provider)
+                .unwrap()
+                .into_iter()
+                .map(|track| (track.name.to_string(), track.id.is_some()))
+                .collect()
+        }
+
+        #[test]
+        fn the_plays_of_every_provider_go_to_the_account_and_name_none_of_its_accounts() {
+            let (_folder, store) = device();
+            store
+                .save("spotify:ada", "spotify", &track("1"), HOUR)
+                .unwrap();
+            store
+                .save("tidal:77", "tidal", &track("2"), HOUR + 30_000)
+                .unwrap();
+            let mut file = track("local:/home/ada/Song.flac");
+            file.name = "File".into();
+            store.save("spotify:ada", "local", &file, 2 * HOUR).unwrap();
+            assert!(store.outgoing().unwrap().is_none());
+
+            store.join().unwrap();
+            let (told, changed) = exchange(&store, History::default());
+            assert!(!changed);
+            // the first was left after half a minute, and the last may still be playing
+            let heard: Vec<_> = told
+                .plays
+                .iter()
+                .map(|play| (play.song.provider.as_str(), play.heard_ms, play.counted))
+                .collect();
+            assert_eq!(
+                heard,
+                [
+                    ("spotify", Some(30_000), false),
+                    ("tidal", Some(200_000), true),
+                    ("local", None, false),
+                ]
+            );
+            let whole = serde_json::to_string(&told).unwrap();
+            assert!(!whole.contains("tidal:77") && !whole.contains("/home/ada"));
+            assert!(store.outgoing().unwrap().unwrap().asked.history.is_empty());
+        }
+
+        #[test]
+        fn a_play_of_another_device_shows_up_and_only_its_own_provider_plays_it() {
+            let (_phone_folder, phone) = device();
+            phone.join().unwrap();
+            phone.save("tidal:ada", "tidal", &track("5"), HOUR).unwrap();
+            let id = TrackId::from("5");
+            phone
+                .heard("tidal", &id, HOUR, Duration::from_secs(150), true)
+                .unwrap();
+            let (told, _) = exchange(&phone, History::default());
+            assert_eq!(
+                (told.plays[0].heard_ms, told.plays[0].counted),
+                (Some(150_000), true)
+            );
+
+            let (_folder, desk) = device();
+            desk.join().unwrap();
+            assert!(exchange(&desk, told.clone()).1);
+            assert_eq!(names(&desk, Some("tidal")), [("Song 5".into(), true)]);
+            assert_eq!(names(&desk, Some("spotify")), [("Song 5".into(), false)]);
+            assert_eq!(names(&desk, None), [("Song 5".into(), false)]);
+            // told again, it is not new
+            assert!(!exchange(&desk, told).1);
+
+            // the provider tells the desk of the same play, a little later
+            let mut again = track("5");
+            again.added_at = Some(HOUR / 1_000 + 60);
+            assert!(
+                desk.keep("tidal:ada", "tidal", &[again])
+                    .unwrap()
+                    .is_empty()
+            );
+
+            desk.leave().unwrap();
+            assert!(names(&desk, Some("tidal")).is_empty());
+            assert!(desk.outgoing().unwrap().is_none());
+        }
+
+        #[test]
+        fn removals_travel_and_an_edit_made_meanwhile_wins() {
+            let (_folder, store) = device();
+            store
+                .save("spotify:ada", "spotify", &track("1"), HOUR)
+                .unwrap();
+            store
+                .save("tidal:ada", "tidal", &track("2"), 2 * HOUR)
+                .unwrap();
+            store.join().unwrap();
+            exchange(&store, History::default());
+
+            // one of another provider has no id in the list and goes all the same
+            let shown = store.load("spotify:ada", Some("spotify")).unwrap();
+            let rows = store.take("spotify:ada", &shown[0]).unwrap();
+            assert_eq!(rows.len(), 1);
+            let sent = store.outgoing().unwrap().unwrap();
+            assert_eq!(sent.asked.history.removed.len(), 1);
+
+            // put back while the server answers that it is gone
+            store.put(&rows).unwrap();
+            let key = PlayKey {
+                provider: "tidal".into(),
+                track: "2".into(),
+                at: 2 * HOUR,
+            };
+            let gone = Synced {
+                seq: 9,
+                more: false,
+                history: History {
+                    removed: vec![key.clone()],
+                    ..History::default()
+                },
+            };
+            assert!(!store.take_in(&sent, &gone).unwrap());
+            assert_eq!(names(&store, None).len(), 2);
+            let (told, _) = exchange(&store, History::default());
+            assert_eq!((told.restored, told.plays.len()), (vec![key.clone()], 1));
+
+            // removed on another device and put back there, it is still one made here
+            let gone = History {
+                removed: vec![key.clone()],
+                ..History::default()
+            };
+            assert!(exchange(&store, gone).1);
+            let back = History {
+                plays: told.plays,
+                ..History::default()
+            };
+            assert!(exchange(&store, back).1);
+            let connection = store.open().unwrap();
+            let scope: String = connection
+                .query_row("SELECT scope FROM plays WHERE track_id = '2'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(scope, "tidal:ada");
+
+            // removed on another device, and cleared there
+            let removal = History {
+                removed: vec![key],
+                ..History::default()
+            };
+            assert!(exchange(&store, removal).1);
+            assert_eq!(names(&store, None).len(), 1);
+            let clear = History {
+                cleared: Some(3 * HOUR),
+                ..History::default()
+            };
+            assert!(exchange(&store, clear).1);
+            let mut old = track("9");
+            old.added_at = Some(HOUR / 1_000);
+            assert!(
+                store
+                    .keep("spotify:ada", "spotify", &[old])
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(names(&store, None).is_empty());
+        }
+
+        #[test]
+        fn clearing_here_clears_what_every_provider_played() {
+            let (_folder, store) = device();
+            store
+                .save("spotify:ada", "spotify", &track("1"), HOUR)
+                .unwrap();
+            store
+                .save("tidal:ada", "tidal", &track("2"), 2 * HOUR)
+                .unwrap();
+            store.join().unwrap();
+            store.wipe("spotify:ada").unwrap();
+            assert!(names(&store, None).is_empty());
+            let (told, _) = exchange(&store, History::default());
+            assert!(told.cleared.is_some() && told.plays.is_empty());
+        }
     }
 }

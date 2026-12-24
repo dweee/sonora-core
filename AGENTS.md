@@ -15,6 +15,9 @@ crates/
               releases, lyrics lookup, downloads, playback clocks, playback on other devices
   archive/    what is kept on disk: catalog pages, library snapshots, lyrics sheets, history,
               downloads, radio stations, equalizer profiles, mosaics, listens waiting to be sent
+  account/    the listener's Sonora account: signing in and keeping its history and the one here
+              the same, whichever provider is signed in
+  wire/       what an app and the server of a Sonora account say to each other
   rooms/      Sonora Sessions: the protocol, the link to the server and finding shared songs here
   music/      provider traits and models, kept tracks and the helpers every provider shares
   sound/      the real-time sound path: decoders, progressive download, equalizer, analysers,
@@ -42,7 +45,8 @@ Dependency direction is strict. Do not create a back edge:
 
 ```
 mobile → archive, rooms, providers, lyric-sources, scrobble, storage
-archive → logic, scrobble, storage
+account → archive
+archive → logic, scrobble, storage, wire
 rooms → logic → lyrics → music → sound
 providers → engine → music, sound
 providers → lyrics

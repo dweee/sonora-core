@@ -1,0 +1,202 @@
+//! What a Sonora app and the server of a Sonora account say to each other, as JSON over HTTP. The server
+//! has types of its own that read and write the same. A field added here has to be optional or defaulted
+//! until every app and the server know it.
+//!
+//! The account is the listener's own. Nothing here names the accounts they have with the services
+//! they play from.
+
+use serde::{Deserialize, Serialize};
+
+/// How far apart two plays of one song on two devices may lie and still be one play heard about
+/// twice, in milliseconds.
+pub const SAME_PLAY_MS: i64 = 5 * 60 * 1_000;
+
+/// The most changes one [`Sync`] may carry. An app with more waiting sends them over several.
+pub const MOST_CHANGES: usize = 1_000;
+
+/// `POST /api/session`: asks for a code to be mailed. A server without mail writes it to its log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskCode {
+    pub email: String,
+}
+
+/// `POST /api/session/code`: signs in with the code, making the account on the first visit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Enter {
+    pub email: String,
+    pub code: String,
+    /// What the listener will know the app by, such as `Sonora on my-laptop`. A browser leaves it
+    /// out and is given a cookie, while an app is answered with [`Entered`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entered {
+    /// Told once. It goes into the `Authorization: Bearer` header of every request, and
+    /// `DELETE /api/session` ends it.
+    pub token: String,
+    /// What the listener goes by, which is also the address of their page.
+    pub name: String,
+}
+
+/// Someone credited on a song.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Artist {
+    pub name: String,
+    /// The provider's own id of the artist's page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Whether the credit links to the account that uploaded the song.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub channel: bool,
+}
+
+/// A song as its provider lists it, with all an app needs to show it in a list and play it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Song {
+    /// The slug of the provider it was played from, such as `spotify`.
+    pub provider: String,
+    /// The provider's own id of the song.
+    pub track: String,
+    pub name: String,
+    /// Everyone credited, the main artist first.
+    #[serde(default)]
+    pub artists: Vec<Artist>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub album: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<String>,
+    /// The address of the cover, without anything in it that signs in to the listener's server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
+}
+
+/// What tells one play from every other of the same listener.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PlayKey {
+    pub provider: String,
+    pub track: String,
+    /// When it started, in milliseconds since the epoch.
+    pub at: i64,
+}
+
+/// One play. Sending it again with more heard updates the one the server holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Play {
+    pub at: i64,
+    #[serde(flatten)]
+    pub song: Song,
+    /// How long it was really heard, with pauses and seeks left out. `None` when nobody measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard_ms: Option<u64>,
+    /// Whether it was heard long enough to count as a listen, by the rule scrobbling follows. A
+    /// song skipped after a second is in the history and in no chart.
+    #[serde(default)]
+    pub counted: bool,
+}
+
+impl Play {
+    pub fn key(&self) -> PlayKey {
+        PlayKey {
+            provider: self.song.provider.clone(),
+            track: self.song.track.clone(),
+            at: self.at,
+        }
+    }
+}
+
+/// What happened to the listening history, in either direction. The clear applies first, then the
+/// removals, then what was taken back, then the plays.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct History {
+    /// Everything up to this moment was cleared, in milliseconds since the epoch. A play from before
+    /// it never comes back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleared: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<PlayKey>,
+    /// Removals taken back. A removed play sent as a new one stays removed. The server tells of them
+    /// as plays, so its own answers leave this empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub restored: Vec<PlayKey>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plays: Vec<Play>,
+}
+
+impl History {
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(self.cleared.is_some())
+            + self.removed.len()
+            + self.restored.len()
+            + self.plays.len()
+    }
+}
+
+/// `POST /api/sync`: hands over what happened on this device and asks what happened elsewhere.
+/// Sending the same changes twice does no harm, so an app repeats a request it got no answer to.
+/// Whatever else an account comes to hold gets a field beside `history`, on one common `since`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sync {
+    /// The `seq` of the last answer, or 0 to be told everything.
+    #[serde(default)]
+    pub since: u64,
+    #[serde(default)]
+    pub history: History,
+}
+
+/// The answer to a [`Sync`]: what any device changed after `since`, the asking one included, so its
+/// own changes come back once.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Synced {
+    /// What the next request sends as `since`, once these changes are stored.
+    pub seq: u64,
+    /// Whether more changes wait, so the app asks again at once.
+    #[serde(default)]
+    pub more: bool,
+    #[serde(default)]
+    pub history: History,
+}
+
+/// `POST /api/playing`: what the device plays right now. `song` is `None` once it stops.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Playing {
+    pub song: Option<Song>,
+    /// How far into the song playback is.
+    #[serde(default)]
+    pub position_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_play_from_an_app_that_knows_less_still_reads() {
+        let play: Play =
+            serde_json::from_str(r#"{"at":5,"provider":"tidal","track":"7","name":"Song"}"#)
+                .unwrap();
+        assert_eq!(play.key().track, "7");
+        assert_eq!((play.heard_ms, play.counted), (None, false));
+    }
+
+    #[test]
+    fn a_side_that_knows_of_more_than_history_is_still_understood() {
+        let asked: Sync =
+            serde_json::from_str(r#"{"since":3,"history":{"cleared":9},"favorites":{"added":[]}}"#)
+                .unwrap();
+        assert_eq!((asked.since, asked.history.cleared), (3, Some(9)));
+        assert_eq!(serde_json::from_str::<Sync>("{}").unwrap(), Sync::default());
+    }
+}

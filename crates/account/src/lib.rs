@@ -1,0 +1,311 @@
+//! The listener's Sonora account: signing in to it with a mailed code, and keeping the history here
+//! and the one it holds the same. It is an account of its own and works whichever provider is signed
+//! in, or none. No UI toolkit underneath.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, bail};
+use archive::history::Store;
+use music::cover::signed::blank;
+use music::{Track, TrackId, credentials, tls};
+use reqwest::{Method, RequestBuilder, StatusCode, Url};
+use serde::{Deserialize, Serialize};
+use wire::{Artist, AskCode, Enter, Entered, Song, Synced};
+
+pub use wire::Playing;
+
+/// The official server.
+pub const OFFICIAL: &str = "https://fm.sono.rs";
+/// The folder the sign-in is kept in, among those of the providers.
+const FOLDER: &str = "sonora";
+/// How long a request waits for its answer.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// A listener signed in on this device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    /// The server the account is on.
+    pub server: String,
+    token: String,
+    /// What the listener goes by there.
+    pub name: String,
+    pub email: String,
+}
+
+impl Member {
+    /// The address of the listener's page.
+    pub fn page(&self) -> String {
+        format!("{}/user/{}", self.server, self.name)
+    }
+}
+
+/// Why the server turned a request down, for the app to say in its own words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The address is not one mail can be sent to.
+    BadAddress,
+    /// The server takes no new accounts.
+    Closed,
+    /// The code is wrong or ran out.
+    WrongCode,
+    /// The device was signed out from elsewhere.
+    SignedOut,
+}
+
+impl Refusal {
+    /// The refusal behind an error, if it is one.
+    pub fn of(error: &anyhow::Error) -> Option<Self> {
+        error.downcast_ref().copied()
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::BadAddress => "the server cannot send mail to this address",
+            Self::Closed => "the server takes no new accounts",
+            Self::WrongCode => "the code is wrong or ran out",
+            Self::SignedOut => "the device was signed out",
+        })
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// The address of the server `typed` stands for, or the official one when nothing is typed. A bare
+/// host is taken to mean https, except on this computer.
+pub fn address(typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return Some(OFFICIAL.to_owned());
+    }
+    let here = ["localhost", "127.0.0.1", "[::1]"]
+        .iter()
+        .any(|host| typed == *host || typed.starts_with(&format!("{host}:")));
+    let written = match (typed.contains("://"), here) {
+        (true, _) => typed.to_owned(),
+        (false, true) => format!("http://{typed}"),
+        (false, false) => format!("https://{typed}"),
+    };
+    let url = Url::parse(&written).ok()?;
+    url.host_str()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+}
+
+/// Has the server mail a code to `email`.
+pub async fn ask(server: &str, email: &str) -> Result<()> {
+    let asked = AskCode {
+        email: email.to_owned(),
+    };
+    let request = http().post(format!("{server}/api/session")).json(&asked);
+    send(request, |status| match status {
+        StatusCode::BAD_REQUEST => Some(Refusal::BadAddress),
+        StatusCode::FORBIDDEN => Some(Refusal::Closed),
+        _ => None,
+    })
+    .await?;
+    Ok(())
+}
+
+/// Signs this device in with the mailed code.
+pub async fn enter(server: &str, email: &str, code: &str) -> Result<Member> {
+    let entered = Enter {
+        email: email.to_owned(),
+        code: code.to_owned(),
+        device: Some(format!(
+            "Sonora on {}",
+            gethostname::gethostname().to_string_lossy()
+        )),
+    };
+    let request = http()
+        .post(format!("{server}/api/session/code"))
+        .json(&entered);
+    let Entered { token, name } = send(request, |status| match status {
+        StatusCode::BAD_REQUEST => Some(Refusal::BadAddress),
+        StatusCode::FORBIDDEN => Some(Refusal::WrongCode),
+        _ => None,
+    })
+    .await?
+    .json()
+    .await
+    .context("cannot read the sign-in")?;
+    Ok(Member {
+        server: server.to_owned(),
+        token,
+        name,
+        email: email.trim().to_lowercase(),
+    })
+}
+
+/// Keeps the sign-in for the next launch. It writes a file, so it blocks.
+pub fn keep(member: &Member) -> Result<()> {
+    let body = serde_json::to_vec(member).context("cannot encode the sign-in")?;
+    credentials::write(&file(), &body).context("cannot keep the sign-in")
+}
+
+/// The listener who signed in here before. It reads a file, so it blocks.
+pub fn restore() -> Option<Member> {
+    let body = std::fs::read(file()).ok()?;
+    serde_json::from_slice(&body)
+        .inspect_err(|error| log::warn!("account: cannot read the sign-in: {error}"))
+        .ok()
+}
+
+/// Forgets the sign-in of this device.
+pub fn forget() {
+    credentials::remove(&file());
+}
+
+/// Ends the sign-in on the server. What the device handed in stays with the account.
+pub async fn leave(member: &Member) -> Result<()> {
+    signed(member, Method::DELETE, "/api/session", |request| request).await?;
+    Ok(())
+}
+
+/// A song that plays, as the account is told of it. A file of the listener's own goes without its
+/// path, and a cover without what signs in to a server.
+pub fn song(provider: &str, track: &Track) -> Song {
+    Song {
+        provider: provider.to_owned(),
+        track: track
+            .id
+            .as_ref()
+            .and_then(TrackId::provider)
+            .unwrap_or_default()
+            .to_owned(),
+        name: track.name.clone(),
+        artists: match track.artist_refs.is_empty() {
+            true => vec![Artist {
+                name: track.artists.to_string(),
+                ..Artist::default()
+            }],
+            false => track
+                .artist_refs
+                .iter()
+                .map(|artist| Artist {
+                    name: artist.name.clone(),
+                    ..Artist::default()
+                })
+                .collect(),
+        },
+        album: track.album.to_string(),
+        cover: track
+            .cover
+            .as_deref()
+            .filter(|cover| cover.starts_with("http"))
+            .map(blank),
+        duration_ms: track.duration.as_millis() as u64,
+        explicit: track.explicit,
+        ..Song::default()
+    }
+}
+
+/// Tells the account what plays here, or that nothing does.
+pub async fn playing(member: &Member, playing: &Playing) -> Result<()> {
+    signed(member, Method::POST, "/api/playing", |request| {
+        request.json(playing)
+    })
+    .await?;
+    Ok(())
+}
+
+/// Hands the changes made here to the account and takes in the ones made elsewhere, until both sides
+/// hold the same. Returns whether the history here changed.
+pub async fn sync(member: &Member, store: &Store) -> Result<bool> {
+    let mut changed = false;
+    loop {
+        let reader = store.clone();
+        let sent = tokio::task::spawn_blocking(move || reader.outgoing())
+            .await
+            .context("the read stopped")??;
+        let Some(sent) = sent else {
+            return Ok(changed);
+        };
+        let answer: Synced = signed(member, Method::POST, "/api/sync", |request| {
+            request.json(&sent.asked)
+        })
+        .await?
+        .json()
+        .await
+        .context("cannot read what the account holds")?;
+        let more = sent.more || answer.more;
+        let writer = store.clone();
+        changed |= tokio::task::spawn_blocking(move || writer.take_in(&sent, &answer))
+            .await
+            .context("the write stopped")??;
+        if !more {
+            return Ok(changed);
+        }
+    }
+}
+
+/// Sends a request in the listener's name.
+async fn signed(
+    member: &Member,
+    method: Method,
+    path: &str,
+    fill: impl FnOnce(RequestBuilder) -> RequestBuilder,
+) -> Result<reqwest::Response> {
+    let request = http()
+        .request(method, format!("{}{path}", member.server))
+        .bearer_auth(&member.token);
+    send(fill(request), |status| {
+        (status == StatusCode::UNAUTHORIZED).then_some(Refusal::SignedOut)
+    })
+    .await
+}
+
+/// Sends a request and turns an answer that is no success into an error, a [`Refusal`] when `refusal`
+/// knows what its status means there.
+async fn send(
+    request: RequestBuilder,
+    refusal: impl FnOnce(StatusCode) -> Option<Refusal>,
+) -> Result<reqwest::Response> {
+    let answer = request.send().await.context("cannot reach the server")?;
+    let status = answer.status();
+    if status.is_success() {
+        return Ok(answer);
+    }
+    match refusal(status) {
+        Some(refusal) => Err(refusal.into()),
+        None => bail!("the server answered {status}"),
+    }
+}
+
+fn http() -> &'static reqwest::Client {
+    static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+    HTTP.get_or_init(|| {
+        tls::preconfigure(reqwest::Client::builder())
+            .timeout(PATIENCE)
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+fn file() -> PathBuf {
+    credentials::dir(FOLDER).join(credentials::FILE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_reads_the_way_it_is_typed() {
+        for (typed, address) in [
+            ("", Some(OFFICIAL)),
+            ("  ", Some(OFFICIAL)),
+            ("fm.ada.example", Some("https://fm.ada.example")),
+            ("fm.ada.example/user/ada", Some("https://fm.ada.example")),
+            ("localhost:8080", Some("http://localhost:8080")),
+            ("http://192.168.0.2:8080/", Some("http://192.168.0.2:8080")),
+            ("ftp://ada.example", None),
+            ("two words", None),
+        ] {
+            assert_eq!(super::address(typed).as_deref(), address, "{typed}");
+        }
+    }
+}

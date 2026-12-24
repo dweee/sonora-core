@@ -10,6 +10,7 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/sonorahq/sonora-core"
 
 [workspace.dependencies]
+account = { path = "crates/account" }
 aes = "0.9"
 ctr = "0.10"
 agent = { path = "crates/agent" }
@@ -35,6 +36,7 @@ storage = { path = "crates/storage" }
 subsonic = { path = "crates/subsonic" }
 tidal = { path = "crates/tidal" }
 widevine = { path = "crates/widevine" }
+wire = { path = "crates/wire" }
 youtube = { path = "crates/youtube" }
 
 alsa = "0.11"
