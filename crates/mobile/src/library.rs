@@ -16,7 +16,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::arrange::{self, Arrangement, Choices, Likes, SongContext};
 use crate::borrowed;
-use crate::covers::Covers;
+use crate::covers::{Covers, restored};
 use crate::folders::{Outline, PlaylistRow};
 use crate::models::{SavedIds, SavedKind};
 use crate::session::{Accounts, Signed};
@@ -177,7 +177,7 @@ impl Snapshots {
         }
         let mut rows = kept.rows;
         for row in &mut rows {
-            row.covers(&mut |cover| self.covers.restored(slug, cover));
+            row.covers(&mut |cover| restored(&self.covers, slug, cover));
         }
         Some((kept.shape, rows))
     }

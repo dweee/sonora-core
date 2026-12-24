@@ -1,6 +1,8 @@
 //! Turns a picture the listener picked into a playlist cover a provider accepts, and picks the
 //! size a cover server is asked for when a cover is drawn small.
 
+pub mod signed;
+
 use std::fmt;
 use std::io::{Cursor, Read as _};
 use std::path::Path;

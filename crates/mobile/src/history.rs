@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use serde::Deserialize;
 use storage::Database;
 
-use crate::covers::Covers;
+use crate::covers::{Covers, restored};
 use crate::guard::attempt;
 
 /// How far apart two plays of one track may lie and still be one play, in milliseconds. A
@@ -287,7 +287,7 @@ impl Store {
                     album: row.get(6)?,
                     album_id: row.get::<_, Option<String>>(7)?.map(|id| ItemId::read(&id)),
                     cover: cover
-                        .and_then(|cover| self.covers.restored(slug_of(scope), &cover))
+                        .and_then(|cover| restored(&self.covers, slug_of(scope), &cover))
                         .map(Arc::from),
                     duration: Duration::from_millis(duration.max(0) as u64),
                     added_at: Some(played_at / 1_000),

@@ -1,11 +1,13 @@
 //! The listening history: every play made here and the ones a provider reports with their times,
-//! kept in `state.sqlite` under the account they belong to.
+//! kept in `state.sqlite` under the account they belong to. A cover is kept without the sign-in it
+//! may carry.
 
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use logic::history::LOCAL_LIMIT;
+use music::cover::signed::{Covers, blank};
 use music::{ArtistRef, ItemId, Plays, Track, TrackId};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params, params_from_iter};
@@ -27,23 +29,66 @@ pub type Row = Vec<Value>;
 #[derive(Clone)]
 pub struct Store {
     database: Database,
+    covers: Arc<Covers>,
+    /// Runs [`strip`] before anything else touches the log.
+    stripped: Arc<Once>,
 }
 
 impl Store {
-    pub fn new(database: Database) -> Self {
-        Self { database }
+    /// `covers` signs the covers the log keeps blank. The app tells it when an account signs out.
+    pub fn new(database: Database, covers: Arc<Covers>) -> Self {
+        Self {
+            database,
+            covers,
+            stripped: Arc::default(),
+        }
     }
 
     fn open(&self) -> Result<Connection> {
-        self.database
+        let mut connection = self
+            .database
             .open()
-            .context("cannot open listening history")
+            .context("cannot open listening history")?;
+        self.stripped.call_once(|| {
+            if let Err(error) = strip(&mut connection) {
+                log::warn!("history: cannot take the sign-ins out of old covers: {error:#}");
+            }
+        });
+        Ok(connection)
     }
 
     /// Writes down a play made here, `played_at` in milliseconds, and trims the log.
     pub fn save(&self, scope: &str, provider: &str, track: &Track, played_at: i64) -> Result<()> {
-        insert(&self.open()?, scope, provider, track, played_at)?;
+        self.insert(&self.open()?, scope, provider, track, played_at)?;
         self.prune(scope)
+    }
+
+    /// The newest play of `provider` in the log whose cover cannot be signed, as after the account
+    /// signed in anew. Asking the provider for that song and handing it to [`Self::learn`] signs
+    /// the covers of its server again.
+    pub fn unsigned(&self, scope: &str, provider: &str) -> Result<Option<TrackId>> {
+        let newest: Option<(String, String)> = self
+            .open()?
+            .query_row(
+                "SELECT track_id, cover FROM plays
+                 WHERE scope = ? AND provider = ? AND cover IS NOT NULL
+                 ORDER BY played_at DESC
+                 LIMIT 1",
+                params![scope, provider],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .context("cannot read the newest cover")?;
+        Ok(newest
+            .filter(|(_, cover)| self.covers.signed(provider, cover).is_none())
+            .map(|(id, _)| TrackId::from(id)))
+    }
+
+    /// Takes what signs the covers of `provider` from a track it just answered with.
+    pub fn learn(&self, provider: &str, track: &Track) {
+        if let Some(cover) = track.cover.as_deref() {
+            self.covers.bare(provider, cover);
+        }
     }
 
     /// Writes the plays a provider reported with their times into the log, so they outlive the
@@ -77,7 +122,7 @@ impl Store {
             if played_at <= cleared || known(&transaction, scope, provider, &track_id, played_at)? {
                 continue;
             }
-            if insert(&transaction, scope, provider, track, played_at)? {
+            if self.insert(&transaction, scope, provider, track, played_at)? {
                 kept.push(track.clone());
             }
         }
@@ -86,6 +131,52 @@ impl Store {
             self.prune(scope)?;
         }
         Ok(kept)
+    }
+
+    /// Writes one play into the log, unless it holds that play already, and says whether it did.
+    fn insert(
+        &self,
+        connection: &Connection,
+        scope: &str,
+        provider: &str,
+        track: &Track,
+        played_at: i64,
+    ) -> Result<bool> {
+        let Some(track_id) = track.id.as_ref().map(TrackId::to_string) else {
+            return Ok(false);
+        };
+        let artist_refs = serde_json::to_string(&track.artist_refs)
+            .context("cannot encode listening history artists")?;
+        let cover = track
+            .cover
+            .as_deref()
+            .map(|cover| self.covers.bare(provider, cover));
+        let added = connection
+            .prepare_cached(
+                "INSERT OR IGNORE INTO plays (
+                    scope, provider, track_id, played_at, name, playable, artists,
+                    artist_refs, album, album_id, cover, duration_ms, explicit
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    scope,
+                    provider,
+                    track_id,
+                    played_at,
+                    track.name,
+                    track.playable,
+                    track.artists,
+                    artist_refs,
+                    track.album,
+                    track.album_id.as_ref().map(ItemId::as_str),
+                    cover,
+                    track.duration.as_millis().min(i64::MAX as u128) as i64,
+                    track.explicit,
+                ])
+            })
+            .context("cannot save listening history")?;
+        Ok(added > 0)
     }
 
     /// Trims the account's log, and its removed plays, to the newest [`LOCAL_LIMIT`].
@@ -243,7 +334,7 @@ impl Store {
         let mut query = connection
             .prepare(
                 "SELECT track_id, played_at, name, playable, artists, artist_refs, album,
-                        album_id, cover, duration_ms, explicit
+                        album_id, cover, duration_ms, explicit, provider
                  FROM plays
                  WHERE scope = ?
                  ORDER BY played_at DESC
@@ -256,6 +347,8 @@ impl Store {
                 let artist_refs: Arc<[ArtistRef]> = serde_json::from_str(refs).unwrap_or_default();
                 let played_at: i64 = row.get(1)?;
                 let duration: i64 = row.get(9)?;
+                let cover: Option<String> = row.get(8)?;
+                let provider: String = row.get(11)?;
                 Ok(Track {
                     id: Some(TrackId::from(row.get::<_, String>(0)?)),
                     name: row.get(2)?,
@@ -264,7 +357,9 @@ impl Store {
                     artist_refs,
                     album: row.get(6)?,
                     album_id: row.get::<_, Option<String>>(7)?.map(|id| ItemId::read(&id)),
-                    cover: row.get(8)?,
+                    cover: cover
+                        .and_then(|cover| self.covers.signed(&provider, &cover))
+                        .map(Arc::from),
                     duration: std::time::Duration::from_millis(duration.max(0) as u64),
                     added_at: Some(played_at / 1_000),
                     explicit: row.get(10)?,
@@ -324,45 +419,28 @@ pub fn remember(
     }
 }
 
-/// Writes one play into the log, unless it holds that play already, and says whether it did.
-fn insert(
-    connection: &Connection,
-    scope: &str,
-    provider: &str,
-    track: &Track,
-    played_at: i64,
-) -> Result<bool> {
-    let Some(track_id) = track.id.as_ref().map(TrackId::to_string) else {
-        return Ok(false);
-    };
-    let artist_refs = serde_json::to_string(&track.artist_refs)
-        .context("cannot encode listening history artists")?;
-    let added = connection
-        .prepare_cached(
-            "INSERT OR IGNORE INTO plays (
-                scope, provider, track_id, played_at, name, playable, artists,
-                artist_refs, album, album_id, cover, duration_ms, explicit
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .and_then(|mut statement| {
-            statement.execute(params![
-                scope,
-                provider,
-                track_id,
-                played_at,
-                track.name,
-                track.playable,
-                track.artists,
-                artist_refs,
-                track.album,
-                track.album_id.as_ref().map(ItemId::as_str),
-                track.cover,
-                track.duration.as_millis().min(i64::MAX as u128) as i64,
-                track.explicit,
-            ])
-        })
-        .context("cannot save listening history")?;
-    Ok(added > 0)
+/// Blanks the sign-ins in the covers an earlier version stored whole. Nothing is learned from
+/// them, since the account may have signed out or moved to another server since.
+fn strip(connection: &mut Connection) -> Result<()> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context("cannot start cleaning covers")?;
+    let covers: Vec<String> = transaction
+        .prepare("SELECT DISTINCT cover FROM plays WHERE cover IS NOT NULL")
+        .and_then(|mut query| query.query_map([], |row| row.get(0))?.collect())
+        .context("cannot read stored covers")?;
+    for cover in covers {
+        let bare = blank(&cover);
+        if bare != cover {
+            transaction
+                .execute(
+                    "UPDATE plays SET cover = ? WHERE cover = ?",
+                    params![bare, cover],
+                )
+                .context("cannot clean a cover")?;
+        }
+    }
+    transaction.commit().context("cannot clean covers")
 }
 
 /// Whether the log holds a play of the track within [`SAME_PLAY_MS`] of `played_at`, or held
@@ -404,4 +482,71 @@ pub fn now() -> i64 {
         .unwrap_or_default()
         .as_millis()
         .min(i64::MAX as u128) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIGNED: &str = "https://a.example/rest/getCoverArt?u=ada&t=tok&s=salt&id=1";
+    const SCOPE: &str = "subsonic:ada";
+
+    fn song() -> Track {
+        Track {
+            id: Some(TrackId::Provider("song".into())),
+            name: "Song".into(),
+            cover: Some(SIGNED.into()),
+            ..Default::default()
+        }
+    }
+
+    fn stored(store: &Store) -> String {
+        store
+            .open()
+            .unwrap()
+            .query_row("SELECT cover FROM plays", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn shown(store: &Store) -> Option<Arc<str>> {
+        store.load(SCOPE).unwrap().remove(0).cover
+    }
+
+    #[test]
+    fn a_cover_is_stored_without_its_sign_in_and_shown_with_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let database = Database::at(folder.path().join("state.sqlite"));
+        let covers = Arc::new(Covers::in_memory());
+        let store = Store::new(database, covers.clone());
+
+        store.save(SCOPE, "subsonic", &song(), 1_000).unwrap();
+        assert_eq!(stored(&store), blank(SIGNED));
+        assert_eq!(shown(&store).as_deref(), Some(SIGNED));
+        assert_eq!(store.unsigned(SCOPE, "subsonic").unwrap(), None);
+
+        covers.forget("subsonic");
+        covers.open("subsonic");
+        assert_eq!(shown(&store), None);
+        let lost = store.unsigned(SCOPE, "subsonic").unwrap();
+        assert_eq!(lost, song().id);
+        store.learn("subsonic", &song());
+        assert_eq!(shown(&store).as_deref(), Some(SIGNED));
+    }
+
+    #[test]
+    fn covers_stored_whole_lose_their_sign_in_on_the_next_launch() {
+        let folder = tempfile::tempdir().unwrap();
+        let database = Database::at(folder.path().join("state.sqlite"));
+        let before = Store::new(database.clone(), Arc::new(Covers::in_memory()));
+        before.save(SCOPE, "subsonic", &song(), 1_000).unwrap();
+        before
+            .open()
+            .unwrap()
+            .execute("UPDATE plays SET cover = ?", params![SIGNED])
+            .unwrap();
+
+        let store = Store::new(database, Arc::new(Covers::in_memory()));
+        assert_eq!(stored(&store), blank(SIGNED));
+        assert_eq!(shown(&store), None);
+    }
 }
