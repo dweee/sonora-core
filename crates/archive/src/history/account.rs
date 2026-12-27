@@ -235,26 +235,17 @@ impl Store {
             play.heard_ms.map(|heard| heard as i64),
             play.counted,
         )?;
+        // a play made here that was removed and then put back elsewhere is still one made here
+        let back = recall(transaction, key)?;
         // the same play as this device told of itself, or as the provider told both
         let known = held(transaction, key)?
             .into_iter()
-            .any(|held| held.played_at == key.at || held.scope != ELSEWHERE);
+            .any(|held| held.played_at == key.at || (back.is_none() && held.scope != ELSEWHERE));
         if known {
             return Ok(false);
         }
-        // a play made here that was removed and then put back elsewhere is still one made here
-        let scope: Option<String> = transaction
-            .prepare_cached(
-                "DELETE FROM forgotten_plays
-                 WHERE provider = ? AND track_id = ? AND played_at = ? RETURNING scope",
-            )
-            .and_then(|mut query| {
-                query
-                    .query_map(params![key.provider, key.track, key.at], |row| row.get(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .context("cannot take a removal back")?
-            .pop();
+        let (scope, track_id) =
+            back.unwrap_or_else(|| (ELSEWHERE.to_owned(), play.song.track.clone()));
         let song = &play.song;
         let artists: Vec<ArtistRef> = song
             .artists
@@ -279,9 +270,9 @@ impl Store {
             )
             .and_then(|mut query| {
                 query.execute(params![
-                    scope.as_deref().unwrap_or(ELSEWHERE),
+                    scope,
                     song.provider,
-                    song.track,
+                    track_id,
                     play.at,
                     song.name,
                     names.join(", "),
@@ -522,6 +513,33 @@ fn held(connection: &Connection, key: &PlayKey) -> Result<Vec<Held>> {
         .context("cannot look for a play")?;
     found.retain(|held| !files || told(LOCAL, &held.track_id) == key.track);
     Ok(found)
+}
+
+/// Takes back the removal of exactly the play `key` names. Returns the scope it was in and the id this
+/// device knows its song by, which for a file is its path.
+fn recall(transaction: &Transaction, key: &PlayKey) -> Result<Option<(String, String)>> {
+    let gone: Vec<(i64, String, String)> = transaction
+        .prepare_cached(
+            "SELECT rowid, scope, track_id FROM forgotten_plays WHERE provider = ? AND played_at = ?",
+        )
+        .and_then(|mut query| {
+            query
+                .query_map(params![key.provider, key.at], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect()
+        })
+        .context("cannot look for a removal")?;
+    let mut back = None;
+    for (row, scope, track_id) in gone {
+        if told(&key.provider, &track_id) == key.track {
+            transaction
+                .execute("DELETE FROM forgotten_plays WHERE rowid = ?", [row])
+                .context("cannot take a removal back")?;
+            back = Some((scope, track_id));
+        }
+    }
+    Ok(back)
 }
 
 /// Removes a play that was removed on another device. Returns whether the log had it.

@@ -848,6 +848,41 @@ mod tests {
         }
 
         #[test]
+        fn a_play_of_a_file_on_repeat_that_is_put_back_elsewhere_comes_back() {
+            let (_folder, store) = device();
+            let file = track("local:/home/ada/Song.flac");
+            store.join().unwrap();
+            for at in [HOUR, HOUR + 200_000] {
+                store.save("local:ada", "local", &file, at).unwrap();
+            }
+            let (told, _) = exchange(&store, History::default());
+            assert_eq!(told.plays.len(), 2);
+
+            let gone = History {
+                removed: vec![told.plays[1].key()],
+                ..History::default()
+            };
+            assert!(exchange(&store, gone).1);
+            assert_eq!(names(&store, None).len(), 1);
+            let back = || History {
+                plays: told.plays.clone(),
+                ..History::default()
+            };
+            assert!(exchange(&store, back()).1);
+            assert!(!exchange(&store, back()).1);
+            let connection = store.open().unwrap();
+            let here: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM plays
+                     WHERE scope = 'local:ada' AND track_id = 'local:/home/ada/Song.flac'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(here, 2);
+        }
+
+        #[test]
         fn clearing_here_clears_what_every_provider_played() {
             let (_folder, store) = device();
             store
