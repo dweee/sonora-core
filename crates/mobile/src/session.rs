@@ -38,6 +38,8 @@ const POOLED: usize = 30_000;
 /// What the page Spotify sends the browser to says once the sign-in went through. The app closes
 /// it moments later.
 const SPOTIFY_THROUGH: &str = "Signed in to Spotify. Going back to Sonora.";
+/// What the page Qobuz sends the browser to says once the sign-in went through.
+const QOBUZ_THROUGH: &str = "Signed in to Qobuz. Going back to Sonora.";
 
 /// A streaming service or a server the app can sign in to.
 #[derive(Clone, Debug, uniffi::Record)]
@@ -325,12 +327,15 @@ impl Accounts {
         let spotify = spotify::SpotifyProvider::from_env()
             .with_browser_confirmation(|| SPOTIFY_THROUGH.to_owned());
         let spotify_lyrics = Arc::new(spotify.lyrics());
+        let qobuz =
+            qobuz::QobuzProvider::new().with_browser_confirmation(|| QOBUZ_THROUGH.to_owned());
         let services: Vec<Arc<dyn MusicProvider>> = vec![
             Arc::new(youtube::YouTubeProvider::new()),
             Arc::new(spotify),
             Arc::new(crate::apple::PhoneApple::new()),
             Arc::new(tidal::TidalProvider::new()),
             Arc::new(deezer::DeezerProvider::new()),
+            Arc::new(qobuz),
             Arc::new(soundcloud::SoundCloudProvider::new()),
             Arc::new(subsonic::SubsonicProvider::new()),
             Arc::new(jellyfin::JellyfinProvider::new()),

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
+use music::answer::Bounded as _;
 
 use crate::auth::App;
 
@@ -56,7 +57,7 @@ async fn fetch(http: &reqwest::Client, url: &str) -> Result<String> {
         .map_err(reqwest::Error::without_url)?
         .error_for_status()
         .map_err(reqwest::Error::without_url)?;
-    Ok(response.text().await.map_err(reqwest::Error::without_url)?)
+    response.text_within().await
 }
 
 /// The path of the player's main script, `/resources/<version>/bundle.js`, out of its page.
