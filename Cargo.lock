@@ -2189,6 +2189,7 @@ dependencies = [
  "music",
  "ndk-context",
  "plex",
+ "qobuz",
  "reqwest 0.13.5",
  "ring",
  "rooms",

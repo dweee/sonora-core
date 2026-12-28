@@ -26,6 +26,7 @@ lyric-sources.workspace = true
 lyrics.workspace = true
 music.workspace = true
 plex.workspace = true
+qobuz.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 rooms.workspace = true

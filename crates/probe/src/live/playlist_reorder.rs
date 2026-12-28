@@ -7,6 +7,7 @@ use jellyfin::JellyfinProvider;
 use music::features::PlaylistOrder;
 use music::{MusicApi, MusicProvider};
 use plex::PlexProvider;
+use qobuz::QobuzProvider;
 use tidal::TidalProvider;
 use youtube::YouTubeProvider;
 
@@ -40,6 +41,12 @@ async fn apple_reorders_a_playlist_move_after_move() -> Result<()> {
 #[ignore = "creates, reorders, and deletes a playlist on the connected Deezer account"]
 async fn deezer_reorders_a_playlist_move_after_move() -> Result<()> {
     exercise(&DeezerProvider::new(), "daft punk").await
+}
+
+#[tokio::test]
+#[ignore = "creates, reorders, and deletes a playlist on the connected Qobuz account"]
+async fn qobuz_reorders_a_playlist_move_after_move() -> Result<()> {
+    exercise(&QobuzProvider::new(), "daft punk").await
 }
 
 #[tokio::test]

@@ -31,6 +31,8 @@ const ROTATION_PAUSE: Duration = Duration::from_secs(60);
 /// How long one api request may take before it is given up on.
 const TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT: Duration = Duration::from_secs(10);
+/// The most bytes one api response may unpack to, matching [`music::answer::Bounded`].
+const LARGEST_BODY: usize = 128 * 1024 * 1024;
 
 /// The page that sells a plan streaming full tracks, for a listener whose account has none.
 pub(crate) const UPGRADE: &str = "https://www.qobuz.com/discover-offers";
@@ -485,19 +487,25 @@ fn mark(row: &Value) -> Mark {
 /// Reads an answer, turning Qobuz's refusals into errors a caller can tell apart. Qobuz's own
 /// message goes neither into the error nor into the log, since it can echo the request.
 async fn read(sent: reqwest::Result<reqwest::Response>) -> Result<Value> {
-    let response = sent
+    let mut response = sent
         .map_err(reqwest::Error::without_url)
         .context("cannot reach qobuz")?;
     let status = response.status();
-    let body = match response.bytes().await {
-        Ok(body) => body,
+    let mut body = Vec::new();
+    while let Some(chunk) = match response.chunk().await {
+        Ok(chunk) => chunk,
         // the status says enough of a refusal whose body never arrived
         Err(error) => {
             return Err(refusal(status, &Value::Null).unwrap_or_else(|| {
                 anyhow!(error.without_url()).context("cannot read qobuz's answer")
             }));
         }
-    };
+    } {
+        if body.len() + chunk.len() > LARGEST_BODY {
+            return Err(anyhow!("qobuz's answer is too large"));
+        }
+        body.extend_from_slice(&chunk);
+    }
     let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if let Some(error) = refusal(status, &value) {
         return Err(error);
