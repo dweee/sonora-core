@@ -33,7 +33,8 @@ fn spotify_at(port: u16) -> (Arc<Accounts>, std::path::PathBuf) {
         client_id: "client".into(),
         redirect_uri: format!("http://127.0.0.1:{port}/login"),
         cache_dir: folder.clone(),
-    });
+    })
+    .without_browser();
     let lyrics = Arc::new(provider.lyrics());
     (
         Arc::new(Accounts::with(

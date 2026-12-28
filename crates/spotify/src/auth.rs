@@ -48,7 +48,12 @@ impl Account {
         }
     }
 
-    pub(super) async fn login(&self, prompt: PromptSink, success_message: &str) -> Result<Session> {
+    pub(super) async fn login(
+        &self,
+        prompt: PromptSink,
+        success_message: &str,
+        open_browser: bool,
+    ) -> Result<Session> {
         let path = self.config.credential_path()?;
         let cache_dir = self.config.cache_dir.clone();
         let device = tokio::task::spawn_blocking(move || device_id(&cache_dir))
@@ -63,7 +68,9 @@ impl Account {
                 success_message,
                 |url| {
                     prompt(SignInPrompt::Url(url.to_owned()));
-                    open::that_in_background(url);
+                    if open_browser {
+                        open::that_in_background(url);
+                    }
                 },
             );
             (cached.generation, login)
