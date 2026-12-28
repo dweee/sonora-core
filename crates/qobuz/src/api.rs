@@ -10,8 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow};
 use md5::{Digest as _, Md5};
-use music::answer::{self, MOST_ENTRIES};
+use music::answer::{self, Bounded as _, MOST_ENTRIES};
 use reqwest::StatusCode;
+use reqwest::header::HeaderMap;
 use serde_json::Value;
 
 use crate::app;
@@ -31,6 +32,19 @@ const ROTATION_PAUSE: Duration = Duration::from_secs(60);
 /// How long one api request may take before it is given up on.
 const TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT: Duration = Duration::from_secs(10);
+
+/// How many times an idempotent `GET` request is retried on rate limits, server errors or
+/// dropped connections before its failure belongs to the caller.
+const MAX_RETRIES: u32 = 3;
+
+/// Base wait for exponential backoff before jitter is added.
+const RETRY_BASE: Duration = Duration::from_millis(250);
+
+/// Longest wait honoured from `Retry-After` or backoff before giving up on a retry delay.
+const RETRY_CAP: Duration = Duration::from_secs(5);
+
+/// Lowercase hex alphabet for digest formatting.
+const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// The page that sells a plan streaming full tracks, for a listener whose account has none.
 pub(crate) const UPGRADE: &str = "https://www.qobuz.com/discover-offers";
@@ -75,6 +89,8 @@ pub(crate) struct Api {
     /// Whether a fresh application pair is written back to the stored sign-in. Only a session
     /// that was stored writes, so a session under test never touches the listener's files.
     persist: bool,
+    /// Base wait for exponential backoff, shortened in unit tests.
+    retry_base: Duration,
 }
 
 /// The application pair a session signs with, swapped when Qobuz stops taking it.
@@ -122,6 +138,31 @@ enum Payload<'a> {
     Json(&'a Value),
 }
 
+/// How one request attempt failed, and whether retrying an idempotent request could clear it.
+struct Failed {
+    error: anyhow::Error,
+    retry: Option<Retry>,
+}
+
+/// Why a failed attempt is worth retrying on an idempotent request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retry {
+    /// Qobuz rate-limited the request, optionally naming a wait in `Retry-After`.
+    Throttled(Option<Duration>),
+    /// Qobuz answered with a 5xx server error.
+    Down,
+    /// The connection was dropped before a complete response arrived.
+    Dropped,
+}
+
+impl Payload<'_> {
+    /// Whether this request is an idempotent `GET` that can safely be retried on transient
+    /// transport or server failures.
+    fn idempotent(self) -> bool {
+        matches!(self, Self::Query(_) | Self::Signed(_))
+    }
+}
+
 impl Api {
     pub fn new(http: reqwest::Client, credentials: Credentials, persist: bool) -> Self {
         Self::at(BASE, http, credentials, persist)
@@ -143,6 +184,7 @@ impl Api {
             token: credentials.token,
             user_id: credentials.user_id,
             persist,
+            retry_base: RETRY_BASE,
         }
     }
 
@@ -150,6 +192,13 @@ impl Api {
     #[cfg(test)]
     pub fn player(mut self, player: &str) -> Self {
         self.player = player.to_owned();
+        self
+    }
+
+    /// Overrides the base retry backoff, so unit tests do not sleep for seconds.
+    #[cfg(test)]
+    pub fn retry_base(mut self, wait: Duration) -> Self {
+        self.retry_base = wait;
         self
     }
 
@@ -195,21 +244,54 @@ impl Api {
         self.call(endpoint, Payload::Json(body)).await
     }
 
-    /// Sends one request, and once more with a fresh application pair when Qobuz refuses the
-    /// one held and the web player has since moved on to another.
+    /// Sends one request, rotating the application pair once when Qobuz refuses it, and
+    /// retrying idempotent `GET` calls with bounded exponential backoff on rate limits, 5xx
+    /// server errors and dropped connections.
     async fn call(&self, endpoint: &str, payload: Payload<'_>) -> Result<Value> {
         let mut app = self.app();
-        let mut answered = self.send(endpoint, payload, &app).await;
-        if answered.as_ref().is_err_and(|error| error.is::<Unsigned>()) && self.rotate(&app).await {
-            app = self.app();
-            answered = self.send(endpoint, payload, &app).await;
-        }
+        let mut rotated = false;
+        let mut retries = 0u32;
+        let answered = loop {
+            match self.send(endpoint, payload, &app).await {
+                Ok(value) => break Ok(value),
+                Err(failed)
+                    if !rotated && failed.error.is::<Unsigned>() && self.rotate(&app).await =>
+                {
+                    rotated = true;
+                    app = self.app();
+                }
+                Err(failed) if payload.idempotent() && retries < MAX_RETRIES => {
+                    let Some(retry) = failed.retry else {
+                        break Err(failed.error);
+                    };
+                    let wait = self.backoff(retries, retry);
+                    retries += 1;
+                    log::debug!(
+                        "qobuz: {endpoint} failed ({retry:?}), retrying ({retries}/{MAX_RETRIES}) in {}ms",
+                        wait.as_millis()
+                    );
+                    tokio::time::sleep(wait).await;
+                }
+                Err(failed) => break Err(failed.error),
+            }
+        };
         match &answered {
             Ok(_) => self.keep_app(&app),
             Err(error) if error.is::<Expired>() => self.expired.store(true, Ordering::Relaxed),
             Err(_) => {}
         }
         answered
+    }
+
+    /// How long to wait before retrying attempt `attempt` (0-indexed). Uses `Retry-After` when
+    /// Qobuz supplied one on a 429, else exponential backoff with jitter capped at [`RETRY_CAP`].
+    fn backoff(&self, attempt: u32, retry: Retry) -> Duration {
+        if let Retry::Throttled(Some(after)) = retry {
+            return after;
+        }
+        let base = self.retry_base.saturating_mul(1u32 << attempt);
+        let jitter = base.mul_f64(fastrand::f64());
+        base.saturating_add(jitter).min(RETRY_CAP)
     }
 
     /// Writes a fresh application pair back once Qobuz has taken a request made with it, `app`,
@@ -236,7 +318,7 @@ impl Api {
         });
     }
 
-    async fn send(&self, endpoint: &str, payload: Payload<'_>, app: &App) -> Result<Value> {
+    async fn send(&self, endpoint: &str, payload: Payload<'_>, app: &App) -> Result<Value, Failed> {
         let request = match payload {
             Payload::Query(fields) => self
                 .request(reqwest::Method::GET, endpoint, app)
@@ -287,7 +369,7 @@ impl Api {
             return false;
         }
         log::info!("qobuz: the application key was refused, reading the web player's again");
-        let read = app::discover(&music::tls::client(), &self.player).await;
+        let read = app::discover(&self.player).await;
         // Stamped only once the read has finished, so a request dropped part way through it
         // leaves the next one free to read the player again.
         *lock(&self.rotated) = Some(Instant::now());
@@ -453,7 +535,9 @@ pub(crate) async fn exchange(
         .timeout(TIMEOUT)
         .header("X-App-Id", &app.id)
         .query(&[("code", code), ("private_key", key)]);
-    let value = read(request.send().await).await?;
+    let value = read(request.send().await)
+        .await
+        .map_err(|failed| failed.error)?;
     let token = value["token"]
         .as_str()
         .filter(|token| !token.is_empty())
@@ -484,28 +568,80 @@ fn mark(row: &Value) -> Mark {
 
 /// Reads an answer, turning Qobuz's refusals into errors a caller can tell apart. Qobuz's own
 /// message goes neither into the error nor into the log, since it can echo the request.
-async fn read(sent: reqwest::Result<reqwest::Response>) -> Result<Value> {
-    let response = sent
-        .map_err(reqwest::Error::without_url)
-        .context("cannot reach qobuz")?;
+async fn read(sent: reqwest::Result<reqwest::Response>) -> Result<Value, Failed> {
+    let response = match sent {
+        Ok(response) => response,
+        Err(error) => {
+            let dropped = is_dropped(&error);
+            return Err(Failed {
+                error: anyhow!(error.without_url()).context("cannot reach qobuz"),
+                retry: dropped.then_some(Retry::Dropped),
+            });
+        }
+    };
     let status = response.status();
-    let body = match response.bytes().await {
+    let after = retry_after(response.headers());
+    let body = match response.bytes_within().await {
         Ok(body) => body,
         // the status says enough of a refusal whose body never arrived
         Err(error) => {
-            return Err(refusal(status, &Value::Null).unwrap_or_else(|| {
-                anyhow!(error.without_url()).context("cannot read qobuz's answer")
-            }));
+            if let Some(refused) = refusal(status, &Value::Null) {
+                return Err(Failed {
+                    retry: retry_for(&refused, after),
+                    error: refused,
+                });
+            }
+            let dropped = error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(is_dropped);
+            return Err(Failed {
+                error: error.context("cannot read qobuz's answer"),
+                retry: dropped.then_some(Retry::Dropped),
+            });
         }
     };
     let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    if let Some(error) = refusal(status, &value) {
-        return Err(error);
+    if let Some(refused) = refusal(status, &value) {
+        return Err(Failed {
+            retry: retry_for(&refused, after),
+            error: refused,
+        });
     }
     if value.is_null() {
-        return Err(anyhow!("qobuz answered {status} with no json"));
+        return Err(Failed {
+            error: anyhow!("qobuz answered {status} with no json"),
+            retry: None,
+        });
     }
     Ok(value)
+}
+
+/// The wait named by `Retry-After` in integer seconds, capped at [`RETRY_CAP`].
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let asked = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let seconds = asked.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(seconds).min(RETRY_CAP))
+}
+
+/// Maps a parsed API refusal to its retry classification, if transient.
+fn retry_for(error: &anyhow::Error, after: Option<Duration>) -> Option<Retry> {
+    if error.is::<music::Throttled>() {
+        Some(Retry::Throttled(after))
+    } else if error.is::<Down>() {
+        Some(Retry::Down)
+    } else {
+        None
+    }
+}
+
+/// Whether `error` is a connection dropped mid-request or mid-body (such as a stale keep-alive
+/// socket closed by the peer), as opposed to a timeout, connect failure or size cap.
+fn is_dropped(error: &reqwest::Error) -> bool {
+    !error.is_timeout()
+        && !error.is_connect()
+        && !error.is_builder()
+        && !error.is_redirect()
+        && (error.is_request() || error.is_body())
 }
 
 /// The error an answer stands for, or `None` when it is a good one.
@@ -577,7 +713,12 @@ fn signature(endpoint: &str, fields: &[(&str, String)], stamp: &str, secret: &st
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// The time in whole seconds since the epoch, as Qobuz dates its requests and reports.
@@ -690,6 +831,7 @@ pub(crate) mod tests {
     pub(crate) fn api(server: &Server) -> Api {
         crypto();
         Api::at(&server.base, reqwest::Client::new(), credentials(), false)
+            .retry_base(Duration::from_millis(1))
     }
 
     /// The query of a request line, decoded into names and values.
@@ -983,5 +1125,100 @@ pub(crate) mod tests {
             signature("track/getFileUrl", &fields, &retried["request_ts"], key)
         );
         assert_eq!(api.credentials().app.id, "7654321");
+    }
+
+    #[test]
+    fn hex_encodes_bytes_as_lowercase_pairs() {
+        assert_eq!(hex(&[]), "");
+        assert_eq!(hex(&[0x00, 0x0a, 0x7f, 0xff]), "000a7fff");
+    }
+
+    #[test]
+    fn parses_retry_after_in_seconds_and_caps_it() {
+        let with = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+            retry_after(&headers)
+        };
+        assert_eq!(retry_after(&HeaderMap::new()), None);
+        assert_eq!(with("0"), Some(Duration::from_secs(0)));
+        assert_eq!(with(" 2 "), Some(Duration::from_secs(2)));
+        assert_eq!(with("120"), Some(RETRY_CAP));
+        assert_eq!(with("not-a-number"), None);
+        assert_eq!(with("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+    }
+
+    /// A stand-in server that executes scripted raw TCP replies, for testing headers like
+    /// `Retry-After` and dropped keep-alive connections.
+    enum RawReply {
+        Response(String),
+        Drop,
+    }
+
+    fn start_raw(replies: Vec<RawReply>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let base = format!("http://{}/", listener.local_addr().expect("an address"));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let kept = requests.clone();
+        std::thread::spawn(move || {
+            for reply in replies {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    return;
+                };
+                let request = read_request(&mut socket);
+                lock(&kept).push(request);
+                match reply {
+                    RawReply::Response(text) => {
+                        socket.write_all(text.as_bytes()).ok();
+                    }
+                    RawReply::Drop => {}
+                }
+            }
+        });
+        (base, requests)
+    }
+
+    #[tokio::test]
+    async fn retries_get_on_429_5xx_and_dropped_connections() {
+        crypto();
+        let (base, requests) = start_raw(vec![
+            RawReply::Response(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into(),
+            ),
+            RawReply::Response(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into(),
+            ),
+            RawReply::Drop,
+            RawReply::Response(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}".into(),
+            ),
+        ]);
+        let api = Api::at(&base, reqwest::Client::new(), credentials(), false)
+            .retry_base(Duration::from_millis(1));
+        let answer = api.get("track/get", &[]).await.unwrap();
+        assert_eq!(answer["ok"], true);
+        assert_eq!(lock(&requests).len(), 4);
+    }
+
+    #[tokio::test]
+    async fn never_retries_post_on_5xx_or_dropped_connection() {
+        crypto();
+        for reply in [
+            RawReply::Response(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into(),
+            ),
+            RawReply::Drop,
+        ] {
+            let (base, requests) = start_raw(vec![
+                reply,
+                RawReply::Response(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}".into(),
+                ),
+            ]);
+            let api = Api::at(&base, reqwest::Client::new(), credentials(), false)
+                .retry_base(Duration::from_millis(1));
+            assert!(api.post("favorite/create", &[]).await.is_err());
+            assert_eq!(lock(&requests).len(), 1);
+        }
     }
 }

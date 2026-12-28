@@ -4,18 +4,19 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use futures::{StreamExt as _, TryStreamExt as _};
 use md5::{Digest as _, Md5};
+use moka::sync::Cache;
 use music::features::{IsrcLookup, PlaylistVisibility};
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, CoverSize, Credit,
     Encoding, Found, Genre, GenreDetail, HomeFeed, Isrc, ItemId, MediaKind, MusicApi, Offer, Page,
-    Pages, PlayedFrom, Playlist, PlaylistDetail, Quality, SavedArtist, SearchPart, Stream, Track,
-    Unsubscribed, UserProfile, distinct_covers, editions,
+    Pages, PlayedFrom, Playlist, PlaylistDetail, Quality, ReleaseType, SavedArtist, SearchPart,
+    Stream, Track, Unsubscribed, UserProfile, distinct_covers, editions,
 };
 use serde_json::{Value, json};
 
@@ -69,6 +70,17 @@ const LOOKUPS: usize = 4;
 /// How many recent stream grants, and how many plays, are kept for the listening reports, which
 /// covers the track playing and the ones fetched ahead of it.
 const GRANTS_KEPT: usize = 16;
+/// Maximum entries kept in each bounded per-session artist cache.
+const CACHE_CAPACITY: u64 = 1_024;
+/// How long Qobuz's genre list is cached before refreshing.
+const GENRES_TTL: Duration = Duration::from_secs(60 * 60);
+/// How long the account's subscription check is cached before asking `user/get` again.
+const SUBSCRIBED_TTL: Duration = Duration::from_secs(5 * 60);
+/// Short bound for asking Qobuz for a report blob when playing a vault-kept track, so offline
+/// playback never hangs on reporting.
+const KEPT_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Lowercase hex alphabet for UUID formatting.
+const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// A signed-in Qobuz session. Clones share one transport and one set of stream grants.
 #[derive(Clone)]
@@ -79,14 +91,35 @@ pub struct QobuzClient {
 struct Inner {
     api: Api,
     profile: Mutex<UserProfile>,
-    /// The names of the artists whose page was opened, by id.
-    names: Mutex<HashMap<String, String>>,
-    /// The portraits looked up by artist id, since lists ask for the same ones again.
-    portraits: Mutex<HashMap<String, String>>,
+    /// The names of the artists whose page or releases were read, by id.
+    names: Cache<String, String>,
+    /// The portraits looked up by artist id; `None` remembers an artist with no portrait so lists
+    /// do not keep re-requesting `artist/get`.
+    portraits: Cache<String, Option<String>>,
+    /// The genre list once read, cached so opening each genre page does not refetch it.
+    genres: Mutex<Option<(Instant, Vec<Genre>)>>,
+    /// Whether the account's plan streams full tracks, cached briefly so restricted tracks do not
+    /// call `user/get` on every fallback.
+    subscribed: Mutex<Option<(Instant, bool)>>,
     /// What each recent stream was granted at, so a report can name the format and the blob.
     grants: Mutex<VecDeque<(String, Granted)>>,
     /// The plays whose start was reported and whose end was not, oldest first.
     playing: Mutex<VecDeque<Playing>>,
+}
+
+/// Marker attached when Qobuz names a track- or album-level restriction alongside
+/// `UserUncredentialed`, so lower formats are skipped once an active plan is confirmed.
+#[derive(Clone, Copy, Debug)]
+struct TrackRestricted;
+
+/// What one `track/getFileUrl` request answered with.
+enum GrantReply {
+    /// A full-track stream was granted.
+    Granted(Grant, Granted),
+    /// Only a preview or no URL at this format; a lower format may still stream in full.
+    StepDown,
+    /// The track itself is restricted regardless of format, so lower formats will not unlock it.
+    Restricted,
 }
 
 /// A play under way, and the grant it is heard under. A later grant of the same track, such as a
@@ -118,6 +151,14 @@ struct Granted {
     kept: bool,
 }
 
+impl fmt::Display for TrackRestricted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("track is restricted on qobuz")
+    }
+}
+
+impl std::error::Error for TrackRestricted {}
+
 impl fmt::Debug for Grant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Grant")
@@ -134,8 +175,10 @@ impl QobuzClient {
             inner: Arc::new(Inner {
                 api,
                 profile: Mutex::new(profile),
-                names: Mutex::default(),
-                portraits: Mutex::default(),
+                names: Cache::new(CACHE_CAPACITY),
+                portraits: Cache::new(CACHE_CAPACITY),
+                genres: Mutex::new(None),
+                subscribed: Mutex::new(None),
                 grants: Mutex::new(VecDeque::new()),
                 playing: Mutex::new(VecDeque::new()),
             }),
@@ -159,6 +202,20 @@ impl QobuzClient {
         self.api().credentials()
     }
 
+    /// Cached genre list while still within [`GENRES_TTL`].
+    pub(crate) fn cached_genres(&self) -> Option<Vec<Genre>> {
+        let guard = lock(&self.inner.genres);
+        let (at, genres) = guard.as_ref()?;
+        (at.elapsed() < GENRES_TTL && !genres.is_empty()).then(|| genres.clone())
+    }
+
+    /// Stores the fetched genre list for reuse across genre pages.
+    pub(crate) fn cache_genres(&self, genres: Vec<Genre>) {
+        if !genres.is_empty() {
+            *lock(&self.inner.genres) = Some((Instant::now(), genres));
+        }
+    }
+
     /// Checks the stored token with Qobuz and reads the account it belongs to.
     pub(crate) async fn connect(&self) -> Result<UserProfile> {
         let user = self
@@ -168,18 +225,28 @@ impl QobuzClient {
             .context("cannot reach qobuz with the stored sign-in")?;
         let profile = wire::profile(&user).context("qobuz answered no account")?;
         *lock(&self.inner.profile) = profile.clone();
+        if user.get("credential").is_some() {
+            *lock(&self.inner.subscribed) = Some((Instant::now(), wire::streams(&user)));
+        }
         Ok(profile)
     }
 
-    /// Whether the account's plan streams full tracks, asked of Qobuz each time since a plan can
-    /// run out during a session.
+    /// Whether the account's plan streams full tracks, cached briefly so restricted tracks do not
+    /// query `user/get` on every fallback.
     async fn subscribed(&self) -> Result<bool> {
+        if let Some((at, active)) = *lock(&self.inner.subscribed)
+            && at.elapsed() < SUBSCRIBED_TTL
+        {
+            return Ok(active);
+        }
         let user = self
             .api()
             .get("user/get", &[("user_id", self.user_id().to_owned())])
             .await
             .context("cannot read the qobuz account's plan")?;
-        Ok(wire::streams(&user))
+        let active = wire::streams(&user);
+        *lock(&self.inner.subscribed) = Some((Instant::now(), active));
+        Ok(active)
     }
 
     /// A url for the whole of `track_id` at `quality`, or the best below it the account and the
@@ -191,11 +258,12 @@ impl QobuzClient {
         let mut subscribed = false;
         for format in formats(quality.within(QUALITIES)) {
             match self.ask_grant(track_id, *format).await {
-                Ok(Some((grant, granted))) => {
+                Ok(GrantReply::Granted(grant, granted)) => {
                     self.keep_grant(track_id, granted);
                     return Ok(grant);
                 }
-                Ok(None) => continue,
+                Ok(GrantReply::StepDown) => continue,
+                Ok(GrantReply::Restricted) => break,
                 Err(error) if error.is::<Missing>() => continue,
                 // `Unsubscribed` stops the whole queue, so a track that is only not part of a
                 // plan the account does have must not pass for it.
@@ -203,6 +271,9 @@ impl QobuzClient {
                     subscribed = subscribed || self.subscribed().await?;
                     if !subscribed {
                         return Err(error);
+                    }
+                    if error.is::<TrackRestricted>() {
+                        break;
                     }
                 }
                 Err(error) => return Err(error),
@@ -216,10 +287,9 @@ impl QobuzClient {
     /// Only the format the stream was granted at is asked for, since a range of another file
     /// does not continue this one. The play keeps the report blob of its first grant.
     pub(crate) async fn renew(&self, track_id: &str, grant: &Grant) -> Result<String> {
-        let (fresh, _) = self
-            .ask_grant(track_id, grant.format)
-            .await?
-            .with_context(|| format!("qobuz no longer streams {track_id} in full"))?;
+        let GrantReply::Granted(fresh, _) = self.ask_grant(track_id, grant.format).await? else {
+            bail!("qobuz no longer streams {track_id} in full");
+        };
         let other_file = fresh
             .encoding
             .zip(grant.encoding)
@@ -234,8 +304,8 @@ impl QobuzClient {
         Ok(fresh.url)
     }
 
-    /// Asks for `track_id` at one format. `None` when Qobuz offers only a preview there.
-    async fn ask_grant(&self, track_id: &str, format: u64) -> Result<Option<(Grant, Granted)>> {
+    /// Asks for `track_id` at one format.
+    async fn ask_grant(&self, track_id: &str, format: u64) -> Result<GrantReply> {
         let fields = [
             ("format_id", format.to_string()),
             ("intent", "stream".to_owned()),
@@ -337,32 +407,42 @@ impl QobuzClient {
             .with_context(|| format!("cannot load the qobuz artist {artist_id}"))
     }
 
-    /// Every release Qobuz lists for an artist, newest first.
-    async fn artist_albums(&self, artist_id: &str) -> Result<Vec<Album>> {
+    /// Every release Qobuz lists for an artist, newest first, together with the artist's name
+    /// read off the same `artist/get` response.
+    async fn artist_releases(&self, artist_id: &str) -> Result<(Option<String>, Vec<Album>)> {
         let fields = [
             ("artist_id", artist_id.to_owned()),
             ("extra", "albums".to_owned()),
         ];
-        let albums = self
+        let (header, albums) = self
             .api()
-            .all("artist/get", "albums", &fields, wire::album)
+            .listing("artist/get", "albums", &fields, |_, row| wire::album(row))
             .await
             .with_context(|| format!("cannot load the releases of {artist_id}"))?;
-        Ok(music::newest_first(albums))
+        let name = wire::text(&header["name"]);
+        if let Some(name) = &name {
+            self.inner.names.insert(artist_id.to_owned(), name.clone());
+        }
+        if header.get("image").is_some() || header.get("picture").is_some() {
+            self.inner
+                .portraits
+                .insert(artist_id.to_owned(), wire::artist_picture(&header, false));
+        }
+        Ok((name, music::newest_first(albums)))
     }
 
-    /// The artist's most popular tracks, as Qobuz ranks a search for their name, keeping only
-    /// tracks they perform. The name is known already when the artist's page has just opened.
-    async fn top_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
-        let known = lock(&self.inner.names).get(artist_id).cloned();
-        let name = match known {
-            Some(name) => name,
-            None => wire::text(&self.artist_value(artist_id, 0).await?["name"]).unwrap_or_default(),
-        };
+    /// Every release Qobuz lists for an artist, newest first.
+    async fn artist_albums(&self, artist_id: &str) -> Result<Vec<Album>> {
+        Ok(self.artist_releases(artist_id).await?.1)
+    }
+
+    /// The artist's most popular tracks, as Qobuz ranks a search for `name`, keeping only tracks
+    /// they perform.
+    async fn top_tracks(&self, artist_id: &str, name: &str) -> Result<Vec<Track>> {
         if name.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let found = self.search_raw(&name, Some("tracks"), 50).await?;
+        let found = self.search_raw(name, Some("tracks"), 50).await?;
         let (rows, _) = wire::page(&found, "tracks");
         Ok(rows
             .iter()
@@ -527,7 +607,12 @@ impl MusicApi for QobuzClient {
     async fn artist(&self, artist_id: &str) -> Result<Artist> {
         let value = self.artist_value(artist_id, 50).await?;
         let name = wire::text(&value["name"]).unwrap_or_default();
-        lock(&self.inner.names).insert(artist_id.to_owned(), name.clone());
+        if !name.is_empty() {
+            self.inner.names.insert(artist_id.to_owned(), name.clone());
+        }
+        self.inner
+            .portraits
+            .insert(artist_id.to_owned(), wire::artist_picture(&value, false));
         let (albums, _) = wire::page(&value, "albums");
         let albums = music::newest_first(albums.iter().filter_map(wire::album).collect());
         Ok(Artist {
@@ -540,10 +625,25 @@ impl MusicApi for QobuzClient {
     }
 
     async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
-        let (albums, top_tracks) =
-            tokio::join!(self.artist_albums(artist_id), self.top_tracks(artist_id));
+        let (albums, top_tracks) = match self.inner.names.get(artist_id) {
+            Some(name) => {
+                let (releases, top) = tokio::join!(
+                    self.artist_releases(artist_id),
+                    self.top_tracks(artist_id, &name)
+                );
+                (releases?.1, top)
+            }
+            None => {
+                let (name, albums) = self.artist_releases(artist_id).await?;
+                let top = match name {
+                    Some(name) => self.top_tracks(artist_id, &name).await,
+                    None => Ok(Vec::new()),
+                };
+                (albums, top)
+            }
+        };
         Ok(ArtistCatalogue {
-            albums: albums?,
+            albums,
             top_tracks: top_tracks.unwrap_or_else(|error| {
                 log::warn!("qobuz: cannot rank the tracks of {artist_id}: {error:#}");
                 Vec::new()
@@ -552,7 +652,7 @@ impl MusicApi for QobuzClient {
         })
     }
 
-    /// The artist's popular tracks, then every track of their releases in order.
+    /// The artist's popular tracks, then every track of their distinct releases in order.
     async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
         let catalogue = self.artist_catalogue(artist_id, &[]).await?;
         let mut tracks = catalogue.top_tracks;
@@ -560,12 +660,27 @@ impl MusicApi for QobuzClient {
             .iter()
             .filter_map(|track| track.provider_id().map(str::to_owned))
             .collect();
-        let albums = futures::stream::iter(catalogue.albums.into_iter().take(ALBUMS_PLAYED))
-            .map(|album| async move { self.album_tracks(album.id.as_str()).await })
+        let releases = editions::distinct(catalogue.albums);
+        let albums = futures::stream::iter(releases.into_iter().take(ALBUMS_PLAYED))
+            .map(|album| async move {
+                let id = album.id;
+                let tracks = self.album_tracks(id.as_str()).await;
+                (id, tracks)
+            })
             .buffered(LOOKUPS)
             .collect::<Vec<_>>()
             .await;
-        for album in albums.into_iter().flatten() {
+        for (id, result) in albums {
+            let album = match result {
+                Ok(album) => album,
+                Err(error) if error.is::<Missing>() => continue,
+                Err(error) => {
+                    log::warn!(
+                        "qobuz: cannot load tracks of album {id} for artist {artist_id}: {error:#}"
+                    );
+                    continue;
+                }
+            };
             for track in album {
                 if track
                     .provider_id()
@@ -578,10 +693,12 @@ impl MusicApi for QobuzClient {
         Ok(music::artist_songs(tracks, artist_id))
     }
 
-    /// The track lists of all the artist's releases. A release Qobuz lists and no longer has is
-    /// left out, and any other that cannot be read fails the whole.
+    /// The track lists of all the artist's releases. Exact duplicate releases (such as hi-res and
+    /// CD-quality copies of the same album with the same track count) are fetched once. A release
+    /// Qobuz lists and no longer has is left out, and any other that cannot be read fails the
+    /// whole.
     async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
-        let releases = self.artist_albums(artist_id).await?;
+        let releases = deduplicate_exact(self.artist_albums(artist_id).await?);
         let ids: Vec<ItemId> = releases.iter().map(|release| release.id.clone()).collect();
         let songs: Vec<Vec<Track>> = futures::stream::iter(ids)
             .map(|id| async move {
@@ -606,41 +723,50 @@ impl MusicApi for QobuzClient {
 
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {
         let value = self.artist_value(artist_id, 0).await?;
+        let name = wire::text(&value["name"]).unwrap_or_default();
+        if !name.is_empty() {
+            self.inner.names.insert(artist_id.to_owned(), name.clone());
+        }
+        self.inner
+            .portraits
+            .insert(artist_id.to_owned(), wire::artist_picture(&value, false));
         Ok(ArtistProfile {
-            name: wire::text(&value["name"]).unwrap_or_default(),
+            name,
             cover_large: wire::artist_picture(&value, true),
             biography: wire::biography(&value),
         })
     }
 
     /// Answers from the portraits already looked up first. An artist Qobuz will not answer for is
-    /// left out.
+    /// left out; one Qobuz answered with no portrait for is remembered so lists stop asking.
     async fn artist_images(&self, ids: Vec<String>) -> Result<HashMap<String, String>> {
         let ids: HashSet<String> = ids.into_iter().collect();
         let mut images = HashMap::new();
         let mut missing = Vec::new();
-        {
-            let known = lock(&self.inner.portraits);
-            for id in ids {
-                match known.get(&id) {
-                    Some(portrait) => {
-                        images.insert(id, portrait.clone());
-                    }
-                    None => missing.push(id),
+        for id in ids {
+            match self.inner.portraits.get(&id) {
+                Some(Some(portrait)) => {
+                    images.insert(id, portrait);
                 }
+                Some(None) => {}
+                None => missing.push(id),
             }
         }
-        let found: Vec<(String, String)> = futures::stream::iter(missing)
+        let fetched: Vec<(String, Option<String>)> = futures::stream::iter(missing)
             .map(|id| async move {
                 let value = self.artist_value(&id, 0).await.ok()?;
-                Some((id, wire::artist_picture(&value, false)?))
+                Some((id, wire::artist_picture(&value, false)))
             })
             .buffer_unordered(LOOKUPS)
             .filter_map(std::future::ready)
             .collect()
             .await;
-        lock(&self.inner.portraits).extend(found.iter().cloned());
-        images.extend(found);
+        for (id, portrait) in fetched {
+            self.inner.portraits.insert(id.clone(), portrait.clone());
+            if let Some(portrait) = portrait {
+                images.insert(id, portrait);
+            }
+        }
         Ok(images)
     }
 
@@ -676,8 +802,16 @@ impl MusicApi for QobuzClient {
             return Ok(());
         };
         if granted.kept {
-            let asked = self.ask_grant(track_id, granted.format).await?;
-            (_, granted) = asked.context("qobuz no longer streams the kept track in full")?;
+            let asked = tokio::time::timeout(
+                KEPT_REPORT_TIMEOUT,
+                self.ask_grant(track_id, granted.format),
+            )
+            .await
+            .context("cannot reach qobuz to report the kept track")??;
+            let GrantReply::Granted(_, fresh) = asked else {
+                bail!("qobuz no longer streams the kept track in full");
+            };
+            granted = fresh;
         }
         self.begin(track_id, granted.clone());
         let events = json!([{
@@ -960,7 +1094,8 @@ impl MusicApi for QobuzClient {
     }
 
     async fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>> {
-        Ok(self.playlist(playlist_id).await?.tracks)
+        let (_, tracks) = self.playlist_rows(playlist_id, listed_track).await?;
+        Ok(wire::shared(tracks))
     }
 
     /// Read from the first rows alone, which hold enough distinct covers for a mosaic, so a long
@@ -1095,16 +1230,31 @@ fn formats(quality: Quality) -> &'static [u64] {
 }
 
 /// A full-track grant out of a `track/getFileUrl` answer to a request for `asked`. An answer that
-/// names the account's plan as the reason is `Unsubscribed` whatever else it says. `None` for a preview, or for no url at all, so the caller tries the next
-/// format down.
-fn read_grant(answer: &Value, asked: u64) -> Result<Option<(Grant, Granted)>> {
-    let unplanned = answer["restrictions"]
-        .as_array()
+/// names the account's plan as the reason is `Unsubscribed` whatever else it says (carrying
+/// [`TrackRestricted`] too when a track-level restriction is listed beside it). A track-level
+/// restriction without `UserUncredentialed` returns [`GrantReply::Restricted`] so lower formats
+/// are not retried pointlessly, while a plain preview or format restriction returns
+/// [`GrantReply::StepDown`].
+fn read_grant(answer: &Value, asked: u64) -> Result<GrantReply> {
+    let restrictions = answer["restrictions"].as_array();
+    let unplanned = restrictions
         .into_iter()
         .flatten()
         .any(|restriction| restriction["code"].as_str() == Some(NO_PLAN));
+    let restricted = restrictions
+        .into_iter()
+        .flatten()
+        .filter_map(|restriction| restriction["code"].as_str())
+        .any(|code| code.starts_with("TrackRestricted") || code.starts_with("AlbumRestricted"));
     if unplanned {
-        return Err(anyhow!(Unsubscribed { upgrade: UPGRADE }));
+        let error = anyhow!(Unsubscribed { upgrade: UPGRADE });
+        return Err(match restricted {
+            true => error.context(TrackRestricted),
+            false => error,
+        });
+    }
+    if restricted {
+        return Ok(GrantReply::Restricted);
     }
     let sample = wire::truthy(&answer["sample"])
         || wire::truthy(&answer["is_sample"])
@@ -1112,10 +1262,10 @@ fn read_grant(answer: &Value, asked: u64) -> Result<Option<(Grant, Granted)>> {
             .as_str()
             .is_some_and(|intent| intent != "stream");
     if sample {
-        return Ok(None);
+        return Ok(GrantReply::StepDown);
     }
     let Some(url) = answer["url"].as_str().filter(|url| !url.is_empty()) else {
-        return Ok(None);
+        return Ok(GrantReply::StepDown);
     };
     if !url.starts_with("https://") {
         bail!("qobuz granted a stream that is not https");
@@ -1146,7 +1296,26 @@ fn read_grant(answer: &Value, asked: u64) -> Result<Option<(Grant, Granted)>> {
         blob: answer["blob"].as_str().map(str::to_owned),
         kept: false,
     };
-    Ok(Some((grant, granted)))
+    Ok(GrantReply::Granted(grant, granted))
+}
+
+/// Drops exact duplicate releases (such as hi-res and CD-quality copies of the same release with
+/// identical title, type, year and non-zero track count) while preserving deluxe or extended
+/// editions that carry distinct titles or track counts.
+fn deduplicate_exact(releases: Vec<Album>) -> Vec<Album> {
+    let mut seen: HashSet<(String, ReleaseType, i32, u32)> = HashSet::new();
+    releases
+        .into_iter()
+        .filter(|album| match album.track_count > 0 {
+            true => seen.insert((
+                album.name.to_ascii_lowercase(),
+                album.release_type,
+                album.year,
+                album.track_count,
+            )),
+            false => true,
+        })
+        .collect()
 }
 
 /// The id Qobuz knows one entry of a playlist by, which is what removing it takes, when the row
@@ -1179,18 +1348,21 @@ fn number(id: &str) -> Result<u64> {
 /// A stable id for one play, made from its blob and when it started, shaped as a version 4
 /// UUID the way Qobuz's own players send one.
 fn context_uuid(blob: &str, started: u64) -> String {
-    let mut digest = Md5::digest(format!("{blob}{started}").as_bytes());
+    let mut hasher = Md5::new();
+    hasher.update(blob.as_bytes());
+    hasher.update(started.to_string().as_bytes());
+    let mut digest = hasher.finalize();
     digest[6] = (digest[6] & 0x0f) | 0x40;
     digest[8] = (digest[8] & 0x3f) | 0x80;
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
+    let mut out = String::with_capacity(36);
+    for (index, &byte) in digest.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn iso_8601(seconds: u64) -> String {
@@ -1289,13 +1461,15 @@ mod tests {
     async fn a_track_only_for_sale_does_not_pass_for_a_missing_plan() {
         let refused = json!({"sample": true, "restrictions": [{"code": "TrackRestrictedByPurchaseCredentials"}, {"code": "UserUncredentialed"}]});
         let account = json!({"id": 42, "credential": {"parameters": {"lossless_streaming": true}}});
-        let server = Server::start(vec![(200, refused.clone()), (200, account), (200, refused)]);
+        let server = Server::start(vec![(200, refused), (200, account)]);
         let error = client(&server)
             .grant("99", Quality::Lossless)
             .await
             .unwrap_err();
         assert!(error.is::<Missing>());
         assert!(!error.is::<Unsubscribed>());
+        // stops after confirming the plan without retrying lower formats on a purchase-only track
+        assert_eq!(server.sent().len(), 2);
     }
 
     #[tokio::test]
@@ -1430,6 +1604,9 @@ mod tests {
                 json!({"sample": true, "restrictions": [{"code": "UserUncredentialed"}]}),
             ),
             (429, Value::Null),
+            (429, Value::Null),
+            (429, Value::Null),
+            (429, Value::Null),
         ]);
         let error = client(&server)
             .grant("99", Quality::Lossless)
@@ -1541,14 +1718,19 @@ mod tests {
     #[test]
     fn a_sample_written_as_a_number_is_still_a_preview() {
         let answer = json!({"url": "https://cdn.test/preview", "sample": 1});
-        assert!(read_grant(&answer, 6).unwrap().is_none());
+        assert!(matches!(
+            read_grant(&answer, 6).unwrap(),
+            GrantReply::StepDown
+        ));
     }
 
     #[test]
     fn a_grant_without_a_format_is_at_the_format_asked_for() {
-        let (grant, granted) = read_grant(&json!({"url": "https://cdn.test/full"}), 7)
-            .unwrap()
-            .unwrap();
+        let GrantReply::Granted(grant, granted) =
+            read_grant(&json!({"url": "https://cdn.test/full"}), 7).unwrap()
+        else {
+            panic!("expected a grant");
+        };
         assert_eq!(grant.format, 7);
         assert_eq!(granted.format, 7);
     }
@@ -1585,9 +1767,11 @@ mod tests {
 
     #[test]
     fn a_format_written_as_text_is_read() {
-        let (grant, _) = read_grant(&json!({"url": "https://cdn.test/x", "format_id": "5"}), 6)
-            .unwrap()
-            .unwrap();
+        let GrantReply::Granted(grant, _) =
+            read_grant(&json!({"url": "https://cdn.test/x", "format_id": "5"}), 6).unwrap()
+        else {
+            panic!("expected a grant");
+        };
         assert_eq!(grant.format, 5);
     }
 
@@ -1641,5 +1825,93 @@ mod tests {
         client.streamed(stream).await.unwrap();
         let sent = server.sent();
         assert!(sent[3].contains(r#""blob":"first""#));
+    }
+
+    #[tokio::test]
+    async fn portraits_negatively_cache_artists_without_images() {
+        let server = Server::start(vec![
+            (200, json!({"id": 1, "name": "No Portrait"})),
+            (
+                200,
+                json!({"id": 2, "name": "Has Portrait", "picture": "https://static.qobuz.com/images/artists/2.jpg"}),
+            ),
+        ]);
+        let client = client(&server);
+        let without = client.artist_images(vec!["1".into()]).await.unwrap();
+        assert!(without.is_empty());
+        let with = client.artist_images(vec!["2".into()]).await.unwrap();
+        assert_eq!(with.len(), 1);
+        assert!(with.contains_key("2"));
+        assert_eq!(server.sent().len(), 2);
+
+        // asking again hits neither artist/get for "1" (negatively cached) nor "2" (cached)
+        let second = client
+            .artist_images(vec!["1".into(), "2".into()])
+            .await
+            .unwrap();
+        assert_eq!(second, with);
+        assert_eq!(server.sent().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn subscribed_status_is_cached_across_restricted_tracks() {
+        let refused = json!({"sample": true, "restrictions": [{"code": "TrackRestrictedByPurchaseCredentials"}, {"code": "UserUncredentialed"}]});
+        let account = json!({"id": 42, "credential": {"parameters": {"lossless_streaming": true}}});
+        let server = Server::start(vec![(200, refused.clone()), (200, account), (200, refused)]);
+        let client = client(&server);
+        assert!(
+            client
+                .grant("1", Quality::Lossless)
+                .await
+                .unwrap_err()
+                .is::<Missing>()
+        );
+        assert!(
+            client
+                .grant("2", Quality::Lossless)
+                .await
+                .unwrap_err()
+                .is::<Missing>()
+        );
+        // 1: track/getFileUrl, 2: user/get (cached), 3: track/getFileUrl (no second user/get)
+        assert_eq!(server.sent().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn artist_catalogue_reads_artist_once_when_name_is_uncached() {
+        let server = Server::start(vec![
+            (
+                200,
+                json!({"id": 3, "name": "Daft Punk", "albums": {"total": 1, "items": [
+                    {"id": "a", "title": "Discovery", "release_date_original": "2001-03-12"}
+                ]}}),
+            ),
+            (
+                200,
+                json!({"tracks": {"items": [
+                    {"id": 10, "title": "One More Time", "performer": {"id": 3, "name": "Daft Punk"}, "album": {"id": "a", "title": "Discovery"}}
+                ]}}),
+            ),
+        ]);
+        let catalogue = client(&server).artist_catalogue("3", &[]).await.unwrap();
+        assert_eq!(catalogue.albums.len(), 1);
+        assert_eq!(catalogue.top_tracks.len(), 1);
+        let sent = server.sent();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].starts_with("GET /artist/get?"));
+        assert!(sent[1].starts_with("GET /catalog/search?"));
+    }
+
+    #[tokio::test]
+    async fn playlist_tracks_reads_rows_without_requiring_playlist_header() {
+        let server = Server::start(vec![(
+            200,
+            json!({"tracks": {"total": 1, "items": [
+                {"id": 10, "title": "Song", "album": {"id": "a", "title": "Album"}}
+            ]}}),
+        )]);
+        let tracks = client(&server).playlist_tracks("55").await.unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].name, "Song");
     }
 }

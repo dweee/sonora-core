@@ -5,10 +5,12 @@
 //! Nothing here is stored in the source: the pair is read again whenever Qobuz stops accepting
 //! the one a session holds.
 
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
+use music::answer::Bounded as _;
 
 use crate::auth::App;
 
@@ -18,22 +20,91 @@ pub(crate) const PLAYER: &str = "https://play.qobuz.com";
 /// How long the player's page or script may take to arrive before the read is given up on.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long opening a connection to the web player may take.
+const CONNECT: Duration = Duration::from_secs(10);
+
+/// How many redirects the web player may follow while loading its sign-in page or script.
+const MAX_REDIRECTS: usize = 5;
+
 /// How many trailing characters of the joined seed are padding rather than key.
 const PADDING: usize = 44;
 
-/// Fetches the current application id and signing key of the web player at `player`. `http`
-/// carries no credentials, since the player is public.
-pub(crate) async fn discover(http: &reqwest::Client, player: &str) -> Result<App> {
+/// How long a sign-in scrape of the web player is reused before fetching the script again.
+const SIGN_IN_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// A cached sign-in scrape of the web player, keyed by its base address.
+struct CachedSignIn {
+    at: Instant,
+    player: String,
+    app: App,
+    key: String,
+}
+
+/// Fetches the current application id and signing key of the web player at `player`. Always reads
+/// fresh, since callers only invoke it after Qobuz refused the held pair.
+pub(crate) async fn discover(player: &str) -> Result<App> {
     let player = player.trim_end_matches('/');
-    read_bundle(&bundle(http, player).await?)
+    let app = read_bundle(&bundle(http(), player).await?)?;
+    let mut cache = sign_in_cache();
+    if cache
+        .as_ref()
+        .is_some_and(|cached| cached.player == player && cached.app != app)
+    {
+        *cache = None;
+    }
+    Ok(app)
 }
 
 /// The pair with the key the player redeems its sign-in's one-time code with, all read from one
 /// release of the script. That key is only needed while signing in, so it is never stored.
-pub(crate) async fn for_sign_in(http: &reqwest::Client, player: &str) -> Result<(App, String)> {
-    let bundle = bundle(http, player.trim_end_matches('/')).await?;
-    let key = callback_key(&bundle).context("no callback key in the qobuz web player")?;
-    Ok((read_bundle(&bundle)?, key.to_owned()))
+/// Results are cached briefly so repeated sign-in attempts do not re-fetch the multi-megabyte
+/// bundle.
+pub(crate) async fn for_sign_in(player: &str) -> Result<(App, String)> {
+    let player = player.trim_end_matches('/');
+    {
+        let cache = sign_in_cache();
+        if let Some(cached) = cache.as_ref()
+            && cached.player == player
+            && cached.at.elapsed() < SIGN_IN_TTL
+        {
+            return Ok((cached.app.clone(), cached.key.clone()));
+        }
+    }
+    let bundle = bundle(http(), player).await?;
+    let key = callback_key(&bundle)
+        .context("no callback key in the qobuz web player")?
+        .to_owned();
+    let app = read_bundle(&bundle)?;
+    *sign_in_cache() = Some(CachedSignIn {
+        at: Instant::now(),
+        player: player.to_owned(),
+        app: app.clone(),
+        key: key.clone(),
+    });
+    Ok((app, key))
+}
+
+/// The shared HTTP client for reading the public web player, with bounded connect timeout and
+/// redirect policy.
+fn http() -> &'static reqwest::Client {
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        music::tls::preconfigure(reqwest::Client::builder())
+            .user_agent(agent::named())
+            .connect_timeout(CONNECT)
+            .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+            .build()
+            .unwrap_or_default()
+    });
+    &CLIENT
+}
+
+/// The short-lived cache behind [`for_sign_in`].
+fn sign_in_cache() -> MutexGuard<'static, Option<CachedSignIn>> {
+    static CACHE: OnceLock<Mutex<Option<CachedSignIn>>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The player's whole script, found through its sign-in page.
@@ -56,7 +127,7 @@ async fn fetch(http: &reqwest::Client, url: &str) -> Result<String> {
         .map_err(reqwest::Error::without_url)?
         .error_for_status()
         .map_err(reqwest::Error::without_url)?;
-    Ok(response.text().await.map_err(reqwest::Error::without_url)?)
+    response.text_within().await
 }
 
 /// The path of the player's main script, `/resources/<version>/bundle.js`, out of its page.
@@ -121,10 +192,9 @@ fn zone_parts<'a>(bundle: &'a str, zone: &str) -> Option<(&'a str, &'a str)> {
     let entry = match key_number(head, zone) {
         Some(index) => entries.split("},{").nth(index)?,
         None => {
-            let city = capitalised(zone);
+            let suffix = format!("/{}", capitalised(zone));
             entries.split("},{").find(|entry| {
-                between(entry, "name:\"", "\"")
-                    .is_some_and(|name| name.ends_with(&format!("/{city}")))
+                between(entry, "name:\"", "\"").is_some_and(|name| name.ends_with(&suffix))
             })?
         }
     };
@@ -222,5 +292,33 @@ mod tests {
             "A".repeat(PADDING),
         );
         assert!(read_bundle(&bundle).is_err());
+    }
+
+    #[tokio::test]
+    async fn sign_in_scrape_is_cached_briefly() {
+        use serde_json::{Value, json};
+
+        use crate::api::tests::Server;
+
+        let encoded = encoded();
+        let bundle = format!(
+            r#"production:{{api:{{appId:"123456789"}}}};n.authenticate({{privateKey:"cb-key"}});b.initialization=function(){{a.initialSeed("{}",window.utimezone.london)}};{{london:0,timezones:[{{offset:"GMT",name:"Europe/London",info:"{}",extras:"{}"}}]}}"#,
+            &encoded[..4],
+            &encoded[4..],
+            "A".repeat(PADDING),
+        );
+        let server = Server::start(vec![
+            (
+                200,
+                json!(r#"<script src="/resources/1.0/bundle.js"></script>"#),
+            ),
+            (200, Value::String(bundle)),
+        ]);
+        let first = for_sign_in(&server.base).await.unwrap();
+        let second = for_sign_in(&server.base).await.unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.0.id, "123456789");
+        assert_eq!(first.1, "cb-key");
+        assert_eq!(server.sent().len(), 2);
     }
 }

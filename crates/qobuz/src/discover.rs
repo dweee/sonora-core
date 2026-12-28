@@ -25,6 +25,8 @@ const SHELVES: [(&str, &str); 7] = [
 ];
 /// How many of an artist's releases are read at a time while looking for new ones.
 const RELEASES_PAGE: usize = 20;
+/// How many releases of one artist are read before giving up on a listing that never ends.
+const MOST_RELEASES: usize = 2_000;
 /// How many followed artists are asked about at once.
 const RELEASES_AT_ONCE: usize = 4;
 
@@ -44,13 +46,18 @@ impl QobuzClient {
     }
 
     pub(crate) async fn genre_list(&self) -> Result<Vec<Genre>> {
+        if let Some(genres) = self.cached_genres() {
+            return Ok(genres);
+        }
         let answer = self
             .api()
             .get("genre/list", &[])
             .await
             .context("cannot load the qobuz genres")?;
         let (rows, _) = wire::page(&answer, "genres");
-        Ok(rows.iter().filter_map(wire::genre).collect())
+        let genres: Vec<Genre> = rows.iter().filter_map(wire::genre).collect();
+        self.cache_genres(genres.clone());
+        Ok(genres)
     }
 
     /// The cover of the newest release of a genre, since Qobuz has no pictures of its genres.
@@ -85,7 +92,22 @@ impl QobuzClient {
         since: Date,
         appearances: bool,
     ) -> Result<(ArtistCatalogue, bool)> {
+        self.releases_of_within(artist_id, since, appearances, MOST_RELEASES)
+            .await
+    }
+
+    /// Walks an artist's releases until `since` is passed, `has_more` clears, or the listing
+    /// repeats a page or exceeds `most` entries.
+    async fn releases_of_within(
+        &self,
+        artist_id: &str,
+        since: Date,
+        appearances: bool,
+        most: usize,
+    ) -> Result<(ArtistCatalogue, bool)> {
         let mut found = ArtistCatalogue::default();
+        let mut last: Vec<Option<String>> = Vec::new();
+        let mut seen_rows: usize = 0;
         for offset in (0..).step_by(RELEASES_PAGE) {
             let query = [
                 ("artist_id", artist_id.to_owned()),
@@ -99,6 +121,10 @@ impl QobuzClient {
                 .await
                 .with_context(|| format!("cannot load the new releases of {artist_id}"))?;
             let rows = answer["items"].as_array().map_or(&[][..], Vec::as_slice);
+            let marks: Vec<Option<String>> = rows.iter().map(|row| wire::id(&row["id"])).collect();
+            if !marks.is_empty() && marks == last {
+                return Err(music::answer::endless());
+            }
             let (own, others): (Vec<Album>, Vec<Album>) = rows
                 .iter()
                 .filter_map(wire::album)
@@ -113,10 +139,15 @@ impl QobuzClient {
             if appearances {
                 found.appears_on.extend(page.appears_on);
             }
+            seen_rows = seen_rows.saturating_add(rows.len());
             let more = answer["has_more"].as_bool().unwrap_or(false) && !rows.is_empty();
             if older || !more {
                 return Ok((found, older));
             }
+            if seen_rows >= most || offset >= most {
+                return Err(music::answer::endless());
+            }
+            last = marks;
         }
         Ok((found, false))
     }
@@ -307,5 +338,56 @@ mod tests {
         assert_eq!(track.artists.as_ref(), "Artist");
         assert_eq!((track.disc_number, track.track_number), (2, 5));
         assert!(next.is_none());
+    }
+
+    #[tokio::test]
+    async fn new_releases_refuse_a_repeated_page() {
+        let page = json!({
+            "has_more": true,
+            "items": [
+                {"id": "a", "title": "First", "dates": {"original": "2026-12-01"},
+                 "artists": [{"id": 3, "name": "y", "roles": ["main-artist"]}]}
+            ]
+        });
+        let server = Server::start(vec![(200, page.clone()), (200, page)]);
+        let read = client(&server)
+            .releases_of("3", date(2026, 1, 1), true)
+            .await;
+        assert!(read.is_err());
+        assert_eq!(server.sent().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn new_releases_stop_when_the_cap_is_reached() {
+        let page = |id: &str| {
+            json!({
+                "has_more": true,
+                "items": [
+                    {"id": id, "title": id, "dates": {"original": "2026-12-01"},
+                     "artists": [{"id": 3, "name": "y", "roles": ["main-artist"]}]}
+                ]
+            })
+        };
+        let server = Server::start(vec![(200, page("a")), (200, page("b")), (200, page("c"))]);
+        let read = client(&server)
+            .releases_of_within("3", date(2026, 1, 1), true, 2)
+            .await;
+        assert!(read.is_err());
+        assert_eq!(server.sent().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn genre_list_is_cached_across_calls() {
+        let server = Server::start(vec![(
+            200,
+            json!({"genres": {"items": [{"id": 10, "name": "Jazz"}]}}),
+        )]);
+        let client = client(&server);
+        let first = client.genre_list().await.unwrap();
+        let second = client.genre_list().await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].name, "Jazz");
+        assert_eq!(second.len(), 1);
+        assert_eq!(server.sent().len(), 1);
     }
 }
