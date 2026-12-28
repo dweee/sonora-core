@@ -2831,6 +2831,7 @@ dependencies = [
  "lyrics",
  "music",
  "plex",
+ "qobuz",
  "reqwest 0.13.5",
  "rustls",
  "serde_json",
@@ -2931,6 +2932,31 @@ name = "pxfm"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5688da11ccf90d77535f99e6ea6db13c1c8930cfd0f48a28e00127750724006d"
+
+[[package]]
+name = "qobuz"
+version = "0.55.1"
+dependencies = [
+ "agent",
+ "anyhow",
+ "async-trait",
+ "base64 0.23.1",
+ "engine",
+ "futures",
+ "jiff",
+ "log",
+ "md-5",
+ "music",
+ "open",
+ "reqwest 0.13.5",
+ "ring",
+ "rodio",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sound",
+ "tokio",
+]
 
 [[package]]
 name = "quick-error"

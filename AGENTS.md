@@ -21,7 +21,7 @@ crates/
   sound/      the real-time sound path: decoders, progressive download, equalizer, analysers,
               paced output queue, output devices (no models)
   engine/     the one playback engine every provider plays through, Spotify included
-  spotify/ youtube/ apple/ tidal/ deezer/ soundcloud/ subsonic/ jellyfin/ plex/ local/
+  spotify/ youtube/ apple/ tidal/ deezer/ qobuz/ soundcloud/ subsonic/ jellyfin/ plex/ local/
               one crate per provider
   soloist/    Spotify's headless player: its download, pairing and the engine that drives it
   scrobble/   scrobbling to Last.fm, Libre.fm, ListenBrainz, Maloja and teal.fm

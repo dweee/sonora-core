@@ -11,6 +11,7 @@ use deezer::DeezerProvider;
 use logic::matching::{self, Here};
 use music::features::IsrcLookup;
 use music::{Isrc, MusicProvider, ProviderSession, SongRef, Track};
+use qobuz::QobuzProvider;
 use spotify::SpotifyProvider;
 use tidal::TidalProvider;
 use youtube::YouTubeProvider;
@@ -67,6 +68,12 @@ async fn tidal_finds_songs_by_isrc() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "searches the catalogue through the stored Qobuz session"]
+async fn qobuz_finds_songs_by_isrc() -> Result<()> {
+    finds_by_isrc(&QobuzProvider::new()).await
+}
+
+#[tokio::test]
 #[ignore = "searches the catalogue through the stored YouTube Music session"]
 async fn youtube_finds_songs_by_name() -> Result<()> {
     let signed = sign_in(&YouTubeProvider::new()).await?;
@@ -86,11 +93,12 @@ async fn youtube_finds_songs_by_name() -> Result<()> {
 #[tokio::test]
 #[ignore = "searches the catalogue through every stored session"]
 async fn songs_cross_between_services() -> Result<()> {
-    let providers: [Box<dyn MusicProvider>; 5] = [
+    let providers: [Box<dyn MusicProvider>; 6] = [
         Box::new(SpotifyProvider::from_env()),
         Box::new(AppleProvider::new()),
         Box::new(DeezerProvider::new()),
         Box::new(TidalProvider::new()),
+        Box::new(QobuzProvider::new()),
         Box::new(YouTubeProvider::new()),
     ];
     let mut signed = Vec::new();

@@ -25,6 +25,7 @@ lyric-sources = { path = "crates/lyric-sources" }
 lyrics = { path = "crates/lyrics" }
 music = { path = "crates/music" }
 plex = { path = "crates/plex" }
+qobuz = { path = "crates/qobuz" }
 rooms = { path = "crates/rooms" }
 scrobble = { path = "crates/scrobble" }
 soloist = { path = "crates/soloist" }

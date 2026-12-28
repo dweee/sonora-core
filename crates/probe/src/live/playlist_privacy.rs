@@ -3,6 +3,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail};
 use music::features::PlaylistVisibility;
 use music::{MusicApi, MusicProvider, ProviderSession};
+use qobuz::QobuzProvider;
 use spotify::SpotifyProvider;
 use youtube::YouTubeProvider;
 
@@ -26,6 +27,19 @@ async fn spotify_can_make_a_playlist_public_and_private() -> Result<()> {
 #[ignore = "creates, changes, and deletes a playlist on the connected YouTube Music account"]
 async fn youtube_can_make_a_playlist_public_and_private() -> Result<()> {
     let provider = YouTubeProvider::new();
+    let session = connected(&provider).await?;
+
+    let visibility = session
+        .features
+        .get::<dyn PlaylistVisibility>()
+        .context("the provider does not offer playlist visibility")?;
+    exercise_playlist_privacy(session.api.as_ref(), visibility.as_ref()).await
+}
+
+#[tokio::test]
+#[ignore = "creates, changes, and deletes a playlist on the connected Qobuz account"]
+async fn qobuz_can_make_a_playlist_public_and_private() -> Result<()> {
+    let provider = QobuzProvider::new();
     let session = connected(&provider).await?;
 
     let visibility = session

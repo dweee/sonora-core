@@ -11,6 +11,7 @@ use deezer::DeezerProvider;
 use jellyfin::JellyfinProvider;
 use music::{MusicApi, MusicProvider, Track};
 use plex::PlexProvider;
+use qobuz::QobuzProvider;
 use soundcloud::SoundCloudProvider;
 use spotify::SpotifyProvider;
 use subsonic::SubsonicProvider;
@@ -29,6 +30,7 @@ async fn artist_songs_hold_every_song_of_their_releases() -> Result<()> {
         "deezer" => Box::new(DeezerProvider::new()),
         "jellyfin" => Box::new(JellyfinProvider::new()),
         "plex" => Box::new(PlexProvider::new()),
+        "qobuz" => Box::new(QobuzProvider::new()),
         "soundcloud" => Box::new(SoundCloudProvider::new()),
         "spotify" => Box::new(SpotifyProvider::from_env()),
         "subsonic" => Box::new(SubsonicProvider::new()),
