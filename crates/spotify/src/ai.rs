@@ -11,6 +11,8 @@ use crate::collection::{self, BATCH};
 use crate::session::Session;
 
 const ARTIST_PREFIX: &str = "spotify:artist:";
+/// The most artists kept in memory before the cache starts over.
+const MAX_ARTISTS: usize = 10_000;
 
 /// Spotify's AI marks. Spotify marks artists it believes are AI personas rather than songs,
 /// so a track counts as made by AI when one of its artists is marked. Each artist's answer is
@@ -36,11 +38,22 @@ impl Marks {
 #[async_trait]
 impl AiMarks for Marks {
     async fn made_by_ai(&self, tracks: &[Track]) -> Result<Vec<TrackId>> {
+        let mut marked_artists = HashSet::new();
         let unknown: Vec<String> = {
             let known = self.known();
             let mut seen = HashSet::new();
-            artist_ids(tracks)
-                .filter(|artist| !known.contains_key(*artist) && seen.insert(*artist))
+            for artist in artist_ids(tracks) {
+                match known.get(artist) {
+                    Some(true) => {
+                        marked_artists.insert(artist.to_owned());
+                    }
+                    Some(false) => {}
+                    None => {
+                        seen.insert(artist);
+                    }
+                }
+            }
+            seen.into_iter()
                 .map(|artist| format!("{ARTIST_PREFIX}{artist}"))
                 .collect()
         };
@@ -60,20 +73,25 @@ impl AiMarks for Marks {
             )
             .await?;
             let mut known = self.known();
+            if known.len() + unknown.len() > MAX_ARTISTS {
+                known.clear();
+            }
             // an artist Spotify answered nothing for counts as made by people
             for uri in &unknown {
                 let marked = answered.get(uri).copied().unwrap_or(false);
                 if let Some(artist) = uri.strip_prefix(ARTIST_PREFIX) {
+                    if marked {
+                        marked_artists.insert(artist.to_owned());
+                    }
                     known.insert(artist.to_owned(), marked);
                 }
             }
         }
-        let known = self.known();
         Ok(tracks
             .iter()
             .filter(|track| {
                 artist_ids(std::slice::from_ref(track))
-                    .any(|artist| known.get(artist) == Some(&true))
+                    .any(|artist| marked_artists.contains(artist))
             })
             .filter_map(|track| track.id.clone())
             .collect())

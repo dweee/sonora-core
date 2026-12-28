@@ -14,6 +14,8 @@ const DRIFT: Duration = Duration::from_secs(1);
 /// Lines a lyricsfile and its LRC must share before their timing is compared at all.
 const SHARED: usize = 3;
 const ENDPOINT: &str = "https://lrclib.net/api/search";
+/// How long one lookup may take, body included, since the shared client sets no timeout.
+const TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct LrcLib {
     http: reqwest::Client,
@@ -96,6 +98,7 @@ impl LyricsProvider for LrcLib {
                 ("artist_name", query.artist.as_str()),
             ])
             .header("User-Agent", agent::named())
+            .timeout(TIMEOUT)
             .send()
             .await
             .context("cannot reach lrclib")?;

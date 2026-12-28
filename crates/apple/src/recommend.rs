@@ -26,6 +26,8 @@ const SIMILAR_RELEASES: usize = 2;
 /// a discography may take.
 const ALBUM_PAGE: usize = 100;
 const ALBUM_PAGES: usize = 10;
+/// Hard ceiling on release-feed pages even when walking backwards toward a date cutoff.
+const MAX_RELEASE_PAGES: usize = 500;
 
 /// The page size for Apple's ranked artist songs, and how many such pages one artist may take. The
 /// longest ranking seen holds some thirteen thousand songs.
@@ -733,13 +735,18 @@ async fn album_pages(
     path: &str,
     since: Option<Date>,
 ) -> Result<(Vec<Album>, bool)> {
-    let page_size = if since.is_some() { 25 } else { ALBUM_PAGE };
+    let page_size = match since.is_some() {
+        true => 25,
+        false => ALBUM_PAGE,
+    };
+    let max_pages = match since.is_some() {
+        true => MAX_RELEASE_PAGES,
+        false => ALBUM_PAGES,
+    };
     let limit = page_size.to_string();
     let mut albums = Vec::new();
-    for page in 0.. {
-        if since.is_none() && page == ALBUM_PAGES {
-            break;
-        }
+    let mut seen_next = HashSet::new();
+    for page in 0..max_pages {
         let offset = (page * page_size).to_string();
         let mut query = vec![
             ("limit", limit.as_str()),
@@ -756,7 +763,11 @@ async fn album_pages(
         };
         let outline = wire::outline(&body);
         let mut page = outline.read(&wire::album);
-        let has_next = outline.next.is_present() && !outline.data.is_empty();
+        let has_next = outline
+            .next
+            .as_str()
+            .is_some_and(|next| seen_next.insert(next.to_owned()))
+            && !outline.data.is_empty();
         if let Some(since) = since
             && has_next
             && page.iter().any(|album| {

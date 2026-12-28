@@ -20,6 +20,8 @@ const DOWNLOAD: &str = "https://lyrics.kugou.com/download";
 const SONGS: usize = 4;
 const PAGE: usize = 20;
 const SHEETS: usize = 2;
+/// How long one lookup may take, body included, since the shared client sets no timeout.
+const TIMEOUT: Duration = Duration::from_secs(15);
 const CIPHER: [u8; 16] = [
     0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69,
 ];
@@ -42,6 +44,7 @@ impl Kugou {
                 "{SEARCH}?format=json&keyword={keyword}&page=1&pagesize={PAGE}&showtype=1"
             ))
             .header("User-Agent", agent::named())
+            .timeout(TIMEOUT)
             .send()
             .await
             .context("cannot reach kugou")?;
@@ -68,6 +71,7 @@ impl Kugou {
                 ("duration", &(song.duration * 1000).to_string()),
             ])
             .header("User-Agent", agent::named())
+            .timeout(TIMEOUT)
             .send()
             .await
             .context("cannot reach the kugou lyric index")?;
@@ -95,6 +99,7 @@ impl Kugou {
                 ("charset", "utf8"),
             ])
             .header("User-Agent", agent::named())
+            .timeout(TIMEOUT)
             .send()
             .await
             .context("cannot reach the kugou lyric download")?;

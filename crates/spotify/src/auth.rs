@@ -50,7 +50,10 @@ impl Account {
 
     pub(super) async fn login(&self, prompt: PromptSink, success_message: &str) -> Result<Session> {
         let path = self.config.credential_path()?;
-        let device = device_id(&self.config.cache_dir)?;
+        let cache_dir = self.config.cache_dir.clone();
+        let device = tokio::task::spawn_blocking(move || device_id(&cache_dir))
+            .await
+            .context("cannot read spotify device id")??;
         let (before, login) = {
             let cached = self.cached.lock().unwrap();
             let login = OAuth::login(
@@ -66,14 +69,20 @@ impl Account {
             (cached.generation, login)
         };
         let oauth = login.await.map_err(sign_in_error)?;
-        let mut cached = self.cached.lock().unwrap();
-        if before != cached.generation || !oauth.has_current_grant() {
-            return Err(SignInFailure(SignInProblem::Cancelled).into());
-        }
+        let session = {
+            let mut cached = self.cached.lock().unwrap();
+            if before != cached.generation || !oauth.has_current_grant() {
+                return Err(SignInFailure(SignInProblem::Cancelled).into());
+            }
+            let session = Session::new(oauth, device);
+            cached.session = Some(session.clone());
+            session
+        };
         // a fresh sign-in replaces an older build's, which must not come back if this one ends
-        credentials::remove(&self.config.legacy_file());
-        let session = Session::new(oauth, device);
-        cached.session = Some(session.clone());
+        let legacy = self.config.legacy_file();
+        tokio::task::spawn_blocking(move || credentials::remove(&legacy))
+            .await
+            .ok();
         Ok(session)
     }
 
@@ -99,17 +108,21 @@ impl Account {
     }
 
     pub(super) fn forget(&self) {
-        let mut cached = self.cached.lock().unwrap();
-        cached.generation += 1;
-        cached.session = None;
+        {
+            let mut cached = self.cached.lock().unwrap();
+            cached.generation += 1;
+            cached.session = None;
+        }
         OAuth::forget(&self.config.oauth_file());
         credentials::remove(&self.config.cache_dir.join(credentials::FILE));
         credentials::remove(&credentials::root().join("spotify").join(credentials::FILE));
     }
 
     pub(super) fn cancel_login(&self) {
-        let mut cached = self.cached.lock().unwrap();
-        cached.generation += 1;
+        {
+            let mut cached = self.cached.lock().unwrap();
+            cached.generation += 1;
+        }
         OAuth::cancel_login(&self.config.oauth_file());
     }
 }
@@ -153,22 +166,38 @@ impl AuthConfig {
 }
 
 pub async fn restore(config: &AuthConfig) -> Result<Option<Session>> {
-    if !config.oauth_file().try_exists()? {
+    if !tokio::fs::try_exists(config.oauth_file()).await? {
         return carry_over(config).await;
     }
-    let restored = match OAuth::restore(config.credential_path()?, &config.client_id) {
+    let path = config.credential_path()?;
+    let client_id = config.client_id.clone();
+    let restored = tokio::task::spawn_blocking(move || OAuth::restore(path, &client_id))
+        .await
+        .context("cannot restore spotify credentials")?;
+    let restored = match restored {
         Ok(Some(oauth)) => oauth.validate().await.map(|()| oauth),
         Ok(None) => return Ok(None),
         Err(error) => Err(error),
     };
     match restored {
-        Ok(oauth) => Ok(Some(Session::new(oauth, device_id(&config.cache_dir)?))),
+        Ok(oauth) => {
+            let cache_dir = config.cache_dir.clone();
+            let device = tokio::task::spawn_blocking(move || device_id(&cache_dir))
+                .await
+                .context("cannot read spotify device id")??;
+            Ok(Some(Session::new(oauth, device)))
+        }
         // A grant Spotify rejects gives way to an older credential still on disk.
         Err(error)
             if matches!(error.downcast_ref(), Some(AuthError::Credentials))
-                && config.legacy_file().is_file() =>
+                && tokio::fs::metadata(config.legacy_file())
+                    .await
+                    .is_ok_and(|meta| meta.is_file()) =>
         {
-            OAuth::forget(&config.oauth_file());
+            let oauth_file = config.oauth_file();
+            tokio::task::spawn_blocking(move || OAuth::forget(&oauth_file))
+                .await
+                .ok();
             carry_over(config).await
         }
         Err(error) => Err(sign_in_error(error)),
@@ -188,7 +217,7 @@ struct Legacy {
 /// it, unless Spotify rejects it, which removes it at once.
 async fn carry_over(config: &AuthConfig) -> Result<Option<Session>> {
     let legacy_path = config.legacy_file();
-    let body = match std::fs::read(&legacy_path) {
+    let body = match tokio::fs::read(&legacy_path).await {
         Ok(body) => body,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("cannot read the previous Spotify sign-in"),
@@ -203,10 +232,15 @@ async fn carry_over(config: &AuthConfig) -> Result<Option<Session>> {
     // a file no build can sign in with would keep the account looking signed in forever
     let Some((username, credential)) = read else {
         log::warn!("spotify: removing a previous sign-in that cannot be read");
-        credentials::remove(&legacy_path);
+        tokio::task::spawn_blocking(move || credentials::remove(&legacy_path))
+            .await
+            .ok();
         return Ok(None);
     };
-    let device = device_id(&config.cache_dir)?;
+    let cache_dir = config.cache_dir.clone();
+    let device = tokio::task::spawn_blocking(move || device_id(&cache_dir))
+        .await
+        .context("cannot read spotify device id")??;
     let adopted = OAuth::adopt(
         config.credential_path()?,
         &config.client_id,
@@ -219,7 +253,9 @@ async fn carry_over(config: &AuthConfig) -> Result<Option<Session>> {
         Ok(oauth) => oauth,
         Err(error) => {
             if matches!(error.downcast_ref(), Some(AuthError::Credentials)) {
-                credentials::remove(&legacy_path);
+                tokio::task::spawn_blocking(move || credentials::remove(&legacy_path))
+                    .await
+                    .ok();
             }
             return Err(sign_in_error(error));
         }

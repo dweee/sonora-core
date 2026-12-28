@@ -8,6 +8,7 @@ use anyhow::{Context as _, Result};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use music::answer::Bounded as _;
 use music::cover::{CoverLimits, square_jpeg};
 use music::{MusicBrainzRelease, Track};
 
@@ -23,6 +24,12 @@ const MUSICBRAINZ_RESULTS: &str = "5";
 /// The lowest score MusicBrainz may give a release group for its art to be trusted.
 const MUSICBRAINZ_SCORE: u32 = 90;
 const COVER_ART: &str = "https://coverartarchive.org";
+/// How long opening a connection may take before giving up.
+const CONNECT: Duration = Duration::from_secs(10);
+/// How long a response may go without a byte before the server counts as gone.
+const STALL: Duration = Duration::from_secs(20);
+/// How long one catalogue search may take before handing over to the next.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long the Cover Art Archive may take to answer before the search by name goes on
 /// without it.
 const COVER_ART_TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,9 +52,15 @@ const UPLOAD_LIMITS: CoverLimits = CoverLimits {
 /// Deezer, iTunes and MusicBrainz with the Cover Art Archive. A catalogue that lacks the album,
 /// or refuses or cannot be reached, hands over to the next. It is for a track whose own art
 /// cannot be handed to someone else, so a miss is `None` rather than an error.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ArtworkSearch {
     http: reqwest::Client,
+}
+
+impl Default for ArtworkSearch {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// What a lookup searches for. A track with an album is looked up by the album, so every track
@@ -186,7 +199,12 @@ impl ArtworkQuery {
 
 impl ArtworkSearch {
     pub fn new() -> Self {
-        Self::default()
+        let http = reqwest::Client::builder()
+            .connect_timeout(CONNECT)
+            .read_timeout(STALL)
+            .build()
+            .unwrap_or_default();
+        Self { http }
     }
 
     /// The url of a cover for `query`, or `None` when no catalogue has a result that names the
@@ -252,6 +270,7 @@ impl ArtworkSearch {
         let page: ItunesPage = self
             .http
             .get(ITUNES)
+            .timeout(SEARCH_TIMEOUT)
             .query(&[
                 ("term", terms.as_str()),
                 ("entity", entity),
@@ -262,7 +281,7 @@ impl ArtworkSearch {
             .context("cannot reach itunes")?
             .error_for_status()
             .context("cannot search itunes")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the itunes search")?;
         let candidates = page
@@ -293,6 +312,7 @@ impl ArtworkSearch {
         let found: ReleaseGroups = self
             .http
             .get(MUSICBRAINZ)
+            .timeout(SEARCH_TIMEOUT)
             .header(reqwest::header::USER_AGENT, agent::named())
             .query(&[
                 ("query", terms.as_str()),
@@ -304,7 +324,7 @@ impl ArtworkSearch {
             .context("cannot reach musicbrainz")?
             .error_for_status()
             .context("cannot search musicbrainz")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the musicbrainz search")?;
         let candidates = found
@@ -427,7 +447,7 @@ impl ArtworkSearch {
             .context("cannot reach the cover server")?
             .error_for_status()
             .context("cannot upload the cover")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the answer of the cover server")?;
         let url = answer
@@ -459,6 +479,7 @@ impl ArtworkSearch {
         let response = self
             .http
             .get(endpoint)
+            .timeout(SEARCH_TIMEOUT)
             .query(&[("q", terms.as_str()), ("limit", RESULTS)])
             .send()
             .await
@@ -468,7 +489,7 @@ impl ArtworkSearch {
             anyhow::bail!("deezer answered with status {status}");
         }
         let page: Page<T> = response
-            .json()
+            .json_within()
             .await
             .context("cannot read the deezer search")?;
         if let Some(error) = page.error {

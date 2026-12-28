@@ -78,7 +78,7 @@ pub(super) async fn launch(key: &str, data: &Path, flags: &[&OsStr]) -> Result<D
         .spawn()
         .with_context(|| format!("cannot start {}", path.display()))?;
     if let Some(pid) = child.id()
-        && let Err(error) = std::fs::write(data.join(PID), pid.to_string())
+        && let Err(error) = tokio::fs::write(data.join(PID), pid.to_string()).await
     {
         log::warn!("soloist: cannot record the program's pid: {error}");
     }

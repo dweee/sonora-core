@@ -1,6 +1,6 @@
 use music::answer::Bounded as _;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -35,6 +35,10 @@ const WELL_KNOWN_WAIT: Duration = Duration::from_secs(5);
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
 /// The lexicon counts a track shorter than this only once it has played to the end.
 const WHOLE_BELOW: Duration = Duration::from_secs(120);
+/// How long one submission may spend asking MusicBrainz about its listens. MusicBrainz answers
+/// once a second, so a long backlog would otherwise wait minutes, and the listens past the budget
+/// go with only the answers already known.
+const LOOKUP_BUDGET: Duration = Duration::from_secs(10);
 
 /// teal.fm reads listens straight from the user's ATProto repository, so Sonora signs in to the
 /// account's PDS with an app password and writes the records itself. The app password is what the
@@ -219,8 +223,12 @@ impl Service for TealFm {
 
     async fn scrobble(&self, account: &Account, plays: &[Play]) -> Result<()> {
         let agent = agent();
+        let deadline = Instant::now() + LOOKUP_BUDGET;
         for play in plays {
-            let identity = musicbrainz::identify(play).await;
+            let identity = match Instant::now() < deadline {
+                true => musicbrainz::identify(play).await,
+                false => musicbrainz::known(play),
+            };
             let record = Record {
                 kind: PLAY,
                 view: View::of(play, &agent, Some(datetime(play.at)?), identity.as_ref()),

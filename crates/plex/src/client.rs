@@ -168,14 +168,24 @@ impl PlexClient {
         )
         .await?;
         log::info!("plex: reached {} at {uri}", stored.server.name);
-        if let Some(mut remembered) = auth::load(self.inner.slug)
-            && remembered.server.id == stored.server.id
-            && remembered.server.uri != uri
-        {
-            remembered.server.uri = uri.clone();
-            if let Err(error) = auth::store(self.inner.slug, &remembered) {
-                log::warn!("plex: cannot keep the new address: {error:#}");
+        let slug = self.inner.slug;
+        let server_id = stored.server.id.clone();
+        let updated_uri = uri.clone();
+        let kept = tokio::task::spawn_blocking(move || {
+            if let Some(mut remembered) = auth::load(slug)
+                && remembered.server.id == server_id
+                && remembered.server.uri != updated_uri
+            {
+                remembered.server.uri = updated_uri;
+                auth::store(slug, &remembered)?;
             }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        match kept {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::warn!("plex: cannot keep the new address: {error:#}"),
+            Err(error) => log::warn!("plex: cannot keep the new address: {error}"),
         }
         *self
             .inner

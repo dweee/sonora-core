@@ -20,6 +20,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use engine::Loudness;
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
+use music::answer::Bounded as _;
 use music::features::{
     EditableLibrary, EditorsPicks, FolderEdits, IsrcLookup, NewReleases, Pins, PlaylistFolders,
     PlaylistOrder, PlaylistVisibility, Radio, ShelfPages, Stations,
@@ -129,6 +130,8 @@ const HOLLOW_QUERY: &[(&str, &str)] = &[
 /// to. Without it an unreachable Apple edge holds a request for the OS connect timeout, 21 s
 /// per address on Windows, before the next address is tried.
 const CONNECT: Duration = Duration::from_secs(8);
+/// How long a response may go without a byte before the server counts as gone.
+const STALL: Duration = Duration::from_secs(30);
 
 /// Asks for the artists behind every album in an answer, nested ones included. Apple otherwise
 /// names them in one string with no id, and a card cannot link to an artist without one. Only
@@ -356,6 +359,7 @@ impl AppleClient {
         let http = reqwest::Client::builder()
             .user_agent(AGENT)
             .connect_timeout(CONNECT)
+            .read_timeout(STALL)
             .build()
             .context("cannot build the apple http client")?;
         let bearer = auth::bearer(&http).await?;
@@ -540,10 +544,13 @@ impl AppleClient {
         );
         // A body cut short of the length it announced is the gateway giving up mid answer, not
         // an answer with anything wrong in it.
-        let text = response.bytes().await.map(utf8).map_err(|error| {
-            anyhow::Error::new(error)
-                .context(format!("cannot read the apple music answer for {path}"))
-                .context(Busy(after))
+        let text = response.bytes_within().await.map(utf8).map_err(|error| {
+            let transport = error.is::<reqwest::Error>();
+            let error = error.context(format!("cannot read the apple music answer for {path}"));
+            match transport {
+                true => error.context(Busy(after)),
+                false => error,
+            }
         })?;
         if method != reqwest::Method::GET {
             self.forget();
@@ -693,7 +700,7 @@ impl AppleClient {
             .context("cannot reach apple's play activity service")?;
         let status = response.status();
         if !status.is_success() {
-            let detail = response.text().await.unwrap_or_default();
+            let detail = response.text_within().await.unwrap_or_default();
             bail!("apple play activity answered {status}: {detail}");
         }
         Ok(())
@@ -3277,8 +3284,8 @@ fn library_id(row: &Resource) -> Option<String> {
 
 /// A body as text, decoded the way reqwest's own `text` decodes one. Valid UTF-8 takes over the
 /// buffer the body was collected into rather than being copied out of it.
-fn utf8(body: bytes::Bytes) -> String {
-    match String::from_utf8(Vec::from(body)) {
+fn utf8(body: Vec<u8>) -> String {
+    match String::from_utf8(body) {
         Ok(text) => text,
         Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
     }

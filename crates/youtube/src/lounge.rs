@@ -14,9 +14,10 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE;
+use music::answer::Bounded as _;
 use reqwest::{RequestBuilder, StatusCode};
 use serde_json::Value;
 use sha1::{Digest as _, Sha1};
@@ -27,6 +28,8 @@ const SIGNED_IN: &str = "https://music.youtube.com";
 /// The header every bound request carries the lounge token in.
 const TOKEN_HEADER: &str = "X-YouTube-LoungeId-Token";
 const ANSWER: Duration = Duration::from_secs(15);
+/// The most bytes buffered for a single incomplete lounge chunk before the stream is aborted.
+const CHUNK_LIMIT: usize = 8 * 1024 * 1024;
 /// The screen's `state` values that mean its video moves on: playing, starting, and an advert
 /// or a skipped one before it. Paused, ended, cued and unstarted do not.
 const PLAYING: i64 = 1;
@@ -104,6 +107,9 @@ struct Bound {
     /// The number of the next command map.
     ofs: u64,
     rid: u64,
+    /// Last read cookie header and its file modification time, so repeated lounge requests do not
+    /// re-read and re-parse the cookie store while it is unchanged.
+    cookies: Option<(SystemTime, String)>,
 }
 
 impl Lounge {
@@ -167,6 +173,7 @@ impl Lounge {
                 self.http
                     .post(format!("{}/api/lounge/bc/bind", self.origin())),
             )
+            .await
             .query(&[
                 ("RID", "1"),
                 ("VER", "8"),
@@ -182,7 +189,7 @@ impl Lounge {
             .error_for_status()
             .context("youtube refused the bind to the screen")?;
         let text = response
-            .text()
+            .text_within()
             .await
             .context("cannot read the youtube bind")?;
         {
@@ -194,7 +201,7 @@ impl Lounge {
             bound.rid = 1;
         }
         let mut chunks = Chunks::default();
-        chunks.feed(text.as_bytes());
+        chunks.feed(text.as_bytes())?;
         let mut gone = false;
         while let Some(events) = chunks.next() {
             gone |= self.apply(events, reported);
@@ -271,6 +278,7 @@ impl Lounge {
                 self.http
                     .post(format!("{}/api/lounge/bc/bind", self.origin())),
             )
+            .await
             .query(&query)
             .header(TOKEN_HEADER, &token)
             .form(&body)
@@ -298,6 +306,7 @@ impl Lounge {
                 self.http
                     .get(format!("{}/api/lounge/bc/bind", self.origin())),
             )
+            .await
             .query(&query)
             .header(TOKEN_HEADER, &token)
             .send()
@@ -314,7 +323,7 @@ impl Lounge {
             .await
             .context("the youtube screen poll broke")?
         {
-            chunks.feed(&bytes);
+            chunks.feed(&bytes)?;
             while let Some(events) = chunks.next() {
                 if self.apply(events, reported) {
                     return Ok(Ended::Gone);
@@ -332,6 +341,7 @@ impl Lounge {
                 "{}/api/lounge/pairing/get_lounge_token_batch",
                 self.origin()
             )))
+            .await
             .form(&[("screen_ids", self.screen.as_str())])
             .timeout(ANSWER)
             .send()
@@ -339,7 +349,7 @@ impl Lounge {
             .context("cannot ask youtube for a lounge token")?
             .error_for_status()
             .context("youtube refused a lounge token")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the lounge token")?;
         answer["screens"][0]["loungeToken"]
@@ -357,11 +367,11 @@ impl Lounge {
 
     /// Signs `request` in to the account, with its cookies as they stand now. A guest's
     /// request, or one whose cookies cannot be read, goes out as it is.
-    fn signed(&self, request: RequestBuilder) -> RequestBuilder {
+    async fn signed(&self, request: RequestBuilder) -> RequestBuilder {
         let Some(account) = &self.account else {
             return request;
         };
-        let Some(cookies) = cookies(account) else {
+        let Some(cookies) = self.cookies(account).await else {
             log::warn!("youtube: cannot read the cookies to sign in to the screen with");
             return request;
         };
@@ -489,19 +499,33 @@ impl Lounge {
         }
         gone
     }
-}
-
-/// The `Cookie` header of the account's cookie store. Every cookie in it is YouTube's.
-fn cookies(account: &Account) -> Option<String> {
-    let Ok(stored) = std::fs::read(&account.cookies) else {
-        return Some(account.signed_in.clone()).filter(|cookies| !cookies.is_empty());
-    };
-    let stored: Vec<Value> = serde_json::from_slice(&stored).ok()?;
-    let pairs: Vec<&str> = stored
-        .iter()
-        .filter_map(|cookie| cookie["raw_cookie"].as_str()?.split(';').next())
-        .collect();
-    Some(pairs.join("; "))
+    /// The `Cookie` header of the account's cookie store, cached by modification time so
+    /// unchanged files are not re-read on every lounge call.
+    async fn cookies(&self, account: &Account) -> Option<String> {
+        let modified = tokio::fs::metadata(&account.cookies)
+            .await
+            .and_then(|meta| meta.modified())
+            .ok();
+        if let Some(modified) = modified
+            && let Some((cached_at, cached)) = self.bound().cookies.as_ref()
+            && *cached_at == modified
+        {
+            return Some(cached.clone());
+        }
+        let Ok(stored) = tokio::fs::read(&account.cookies).await else {
+            return Some(account.signed_in.clone()).filter(|cookies| !cookies.is_empty());
+        };
+        let stored: Vec<Value> = serde_json::from_slice(&stored).ok()?;
+        let pairs: Vec<&str> = stored
+            .iter()
+            .filter_map(|cookie| cookie["raw_cookie"].as_str()?.split(';').next())
+            .collect();
+        let header = pairs.join("; ");
+        if let Some(modified) = modified {
+            self.bound().cookies = Some((modified, header.clone()));
+        }
+        Some(header)
+    }
 }
 
 fn check(status: StatusCode) -> Result<()> {
@@ -557,8 +581,12 @@ struct Chunks {
 }
 
 impl Chunks {
-    fn feed(&mut self, bytes: &[u8]) {
+    fn feed(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.buffer.len().saturating_add(bytes.len()) > CHUNK_LIMIT {
+            bail!("the youtube screen sent too much data");
+        }
         self.buffer.extend_from_slice(bytes);
+        Ok(())
     }
 
     /// The next whole batch of events, or `None` until more has arrived.

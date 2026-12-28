@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use lyrics::lrc;
 use music::{Lyrics, LyricsHit, LyricsProvider, LyricsQuery};
@@ -30,22 +30,34 @@ impl PlexLyrics {
 
     /// A client for the sign-in of the account `slug`, kept until the credentials change. This
     /// provider has no session handle, so it reads the same file the session was restored from.
-    fn client(&self, slug: &'static str) -> Result<Option<PlexClient>> {
-        let Some(stored) = auth::load(slug) else {
+    async fn client(&self, slug: &'static str) -> Result<Option<PlexClient>> {
+        let Some(stored) = tokio::task::spawn_blocking(move || auth::load(slug))
+            .await
+            .context("cannot load plex credentials")?
+        else {
             return Ok(None);
         };
         let identity = identity(&stored);
+        {
+            let held = self
+                .client
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((account, known, client)) = held.as_ref()
+                && *account == slug
+                && *known == identity
+            {
+                return Ok(Some(client.clone()));
+            }
+        }
+        let client_id = tokio::task::spawn_blocking(auth::client_id)
+            .await
+            .context("cannot read plex client id")??;
+        let client = PlexClient::new(stored, client_id, slug)?;
         let mut held = self
             .client
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((account, known, client)) = held.as_ref()
-            && *account == slug
-            && *known == identity
-        {
-            return Ok(Some(client.clone()));
-        }
-        let client = PlexClient::new(stored, auth::client_id()?, slug)?;
         *held = Some((slug, identity, client.clone()));
         Ok(Some(client))
     }
@@ -68,7 +80,7 @@ impl LyricsProvider for PlexLyrics {
             return Ok(Vec::new());
         };
         let id = track.id.as_str();
-        let Some(client) = self.client(track.provider)? else {
+        let Some(client) = self.client(track.provider).await? else {
             return Ok(Vec::new());
         };
         let Some(lyrics) = client

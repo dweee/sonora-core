@@ -17,6 +17,7 @@ use engine::Loudness;
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use jiff::civil::Date;
 use md5::{Digest as _, Md5};
+use music::answer::Bounded as _;
 use music::cover::{self, CoverLimits};
 use music::features::{
     CollectionRadio, FolderEdits, IsrcLookup, NewReleases, PlaylistCovers, PlaylistFolders,
@@ -165,6 +166,10 @@ const BACKOFF_CEILING: Duration = Duration::from_secs(10);
 /// How long a connection may take to open, and how long a request may wait between two reads.
 const CONNECT: Duration = Duration::from_secs(10);
 const STALL: Duration = Duration::from_secs(20);
+/// The most artist portraits kept in memory before the cache starts over.
+const PORTRAITS: usize = 4_096;
+/// How many sibling playlist folders are expanded concurrently.
+const FOLDER_READS: usize = 4;
 
 /// The sub-statuses of a `401` that are about the token rather than one thing it asked for: a
 /// token whose session Tidal has ended, a missing or invalid one, and an expired one. Only these,
@@ -290,7 +295,7 @@ impl TidalClient {
             )
             .await
             .context("tidal refused the session")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the tidal session")?;
         if let Some(country) = wire::text(&session, "countryCode") {
@@ -342,7 +347,14 @@ impl TidalClient {
         if usable(&current) {
             return Ok(current.access_token);
         }
-        if let Some(newer) = auth::newer(self.generation(), &current) {
+        let generation = self.generation();
+        let candidate = current.clone();
+        if let Some(newer) =
+            tokio::task::spawn_blocking(move || auth::newer(generation, &candidate))
+                .await
+                .ok()
+                .flatten()
+        {
             log::debug!("tidal: taking the session another one renewed");
             current = Credentials {
                 country_code: current.country_code,
@@ -358,10 +370,13 @@ impl TidalClient {
             false => auth::refresh(&self.inner.http, &current).await,
         }
         .inspect_err(|error| self.revoke_if_refused(error))?;
-        if self.generation() != UNSTORED
-            && let Err(error) = auth::keep(self.generation(), &renewed)
-        {
-            log::warn!("tidal: cannot keep the renewed session: {error:#}");
+        if generation != UNSTORED {
+            let to_keep = renewed.clone();
+            match tokio::task::spawn_blocking(move || auth::keep(generation, &to_keep)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => log::warn!("tidal: cannot keep the renewed session: {error:#}"),
+                Err(error) => log::warn!("tidal: cannot keep the renewed session: {error}"),
+            }
         }
         let token = renewed.access_token.clone();
         *self.inner.credentials.write().await = renewed;
@@ -440,7 +455,7 @@ impl TidalClient {
                 slowed = true;
                 continue;
             }
-            let refusal: Value = response.json().await.unwrap_or(Value::Null);
+            let refusal: Value = response.json_within().await.unwrap_or(Value::Null);
             let sub_status = wire::number(&refusal, "subStatus").unwrap_or(0);
             let session =
                 scope == Scope::Session || sub_status == 0 || TOKEN_TROUBLE.contains(&sub_status);
@@ -512,7 +527,7 @@ impl TidalClient {
             None,
         )
         .await?
-        .json()
+        .json_within()
         .await
         .with_context(|| format!("cannot read the tidal answer for {path}"))
     }
@@ -562,7 +577,7 @@ impl TidalClient {
             .map(str::to_owned)
             .context("tidal answered the playlist with no etag")?;
         let playlist = response
-            .json()
+            .json_within()
             .await
             .context("cannot read the tidal playlist")?;
         Ok((etag, playlist))
@@ -618,7 +633,7 @@ impl TidalClient {
             )
             .await
             .context("cannot create the artwork")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the created artwork")?;
         let id = created
@@ -661,7 +676,7 @@ impl TidalClient {
             .context("cannot upload the artwork")?;
         let status = sent.status();
         if !status.is_success() {
-            let body = sent.text().await.unwrap_or_default();
+            let body = sent.text_within().await.unwrap_or_default();
             bail!("tidal's storage refused the artwork with {status}: {body}");
         }
 
@@ -1556,6 +1571,9 @@ impl MusicApi for TidalClient {
             .collect()
             .await;
         let mut known = lock(&self.inner.portraits);
+        if known.len() + found.len() > PORTRAITS {
+            known.clear();
+        }
         for (id, cover) in found {
             known.insert(id.clone(), cover.clone());
             images.insert(id, cover);
@@ -1636,7 +1654,7 @@ impl MusicApi for TidalClient {
             )
             .await
             .context("cannot create the playlist")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the created playlist")?;
         wire::text(&created, "uuid")
@@ -2119,7 +2137,7 @@ impl FolderEdits for TidalClient {
             )
             .await
             .context("cannot create the folder")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the created folder")?;
         let id = created
@@ -2211,18 +2229,20 @@ impl TidalClient {
                 }
             }
 
-            let mut entries = Vec::with_capacity(rows.len());
-            for row in rows {
-                entries.push(match row {
-                    wire::Filed::Playlist(id) => OutlineEntry::Playlist(ItemId::provider(id)),
-                    wire::Filed::Folder { id, name } => OutlineEntry::Folder(PlaylistFolder {
-                        entries: self.folder_entries(&id).await?,
-                        id: ItemId::provider(id),
-                        name,
-                    }),
-                });
-            }
-            Ok(entries)
+            stream::iter(rows)
+                .map(|row| async move {
+                    Ok(match row {
+                        wire::Filed::Playlist(id) => OutlineEntry::Playlist(ItemId::provider(id)),
+                        wire::Filed::Folder { id, name } => OutlineEntry::Folder(PlaylistFolder {
+                            entries: self.folder_entries(&id).await?,
+                            id: ItemId::provider(id),
+                            name,
+                        }),
+                    })
+                })
+                .buffered(FOLDER_READS)
+                .try_collect()
+                .await
         })
     }
 }

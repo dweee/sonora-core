@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use base64::Engine as _;
 use engine::Loudness;
-use futures::{StreamExt as _, stream};
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use music::answer::{self, Bounded as _, MOST_ENTRIES};
 use music::connect::Connect;
 use music::cover::{self, CoverLimits};
@@ -33,6 +33,12 @@ const LIBRARY_PAGE: usize = 500;
 /// How long the server's name is waited for. It only labels the account, so a slow server is
 /// not worth holding up a sign-in or a launch for.
 const SERVER_NAME_WAIT: Duration = Duration::from_secs(5);
+/// How long opening a connection may take before giving up.
+const CONNECT: Duration = Duration::from_secs(10);
+/// How long a response may go without a byte before the server counts as gone.
+const STALL: Duration = Duration::from_secs(30);
+/// How many container items [`JellyfinClient::songs_of`] expands concurrently.
+const EXPAND_READS: usize = 4;
 /// How many tracks, albums, artists and playlists a search lists.
 const SEARCH_TRACKS: usize = 50;
 const SEARCH_OTHERS: usize = 30;
@@ -184,6 +190,15 @@ impl Query {
     }
 }
 
+/// Builds an HTTP client configured with connect and read stall timeouts.
+pub(crate) fn http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT)
+        .read_timeout(STALL)
+        .build()
+        .unwrap_or_default()
+}
+
 /// Signs in with a username and password by `POST /Users/AuthenticateByName`, and answers what
 /// the account is to be kept as. A refused password says so plainly, apart from an unreachable
 /// server, so the sign-in page can tell the two apart.
@@ -194,7 +209,7 @@ pub async fn authenticate(
     device: &str,
     device_id: &str,
 ) -> Result<Credentials> {
-    let response = reqwest::Client::new()
+    let response = http()
         .post(format!("{server}/Users/AuthenticateByName"))
         .header(AUTHORIZATION, auth::header(device, device_id, None))
         .json(&serde_json::json!({ "Username": username, "Pw": password }))
@@ -264,8 +279,14 @@ pub async fn server_name(server: &str) -> Option<String> {
 impl JellyfinClient {
     pub fn new(credentials: &Credentials) -> Self {
         let server = credentials.server.trim_end_matches('/').to_owned();
+        let http = reqwest::Client::builder()
+            .connect_timeout(CONNECT)
+            .read_timeout(STALL)
+            .redirect(music::link::same_host())
+            .build()
+            .unwrap_or_default();
         Self {
-            http: reqwest::Client::new(),
+            http,
             covers: Covers::new(&server),
             session: Session::default(),
             device_id: credentials.device_id.clone(),
@@ -324,28 +345,38 @@ impl JellyfinClient {
             return Ok(Vec::new());
         }
         let items = self.list(Query::ids(&ids.join(","))).await?;
-        let mut songs = Vec::new();
-        for id in ids {
-            let Some(item) = items.iter().find(|item| &item.id == id) else {
-                continue;
-            };
-            let tracks = match item.kind.as_deref() {
-                Some("Audio") => {
-                    songs.push(item.id.clone());
-                    continue;
+        let by_id: HashMap<&str, Option<&str>> = items
+            .iter()
+            .map(|item| (item.id.as_str(), item.kind.as_deref()))
+            .collect();
+        let targets: Vec<(String, Option<String>)> = ids
+            .iter()
+            .filter_map(|id| {
+                let kind = by_id.get(id.as_str()).copied()?;
+                Some((id.clone(), kind.map(str::to_owned)))
+            })
+            .collect();
+        let batches: Vec<Vec<String>> = stream::iter(targets)
+            .map(|(id, kind)| {
+                let client = self.clone();
+                async move {
+                    let tracks = match kind.as_deref() {
+                        Some("Audio") => return Ok::<_, anyhow::Error>(vec![id]),
+                        Some("MusicAlbum") => client.album_songs(&id).await?,
+                        Some("Playlist") => client.playlist_tracks(&id).await?,
+                        Some("MusicArtist") => client.artist_tracks(&id).await?,
+                        _ => return Ok(Vec::new()),
+                    };
+                    Ok(tracks
+                        .into_iter()
+                        .filter_map(|track| track.id.and_then(TrackId::into_provider))
+                        .collect())
                 }
-                Some("MusicAlbum") => self.album_songs(id).await?,
-                Some("Playlist") => self.playlist_tracks(id).await?,
-                Some("MusicArtist") => self.artist_tracks(id).await?,
-                _ => continue,
-            };
-            songs.extend(
-                tracks
-                    .into_iter()
-                    .filter_map(|track| track.id.and_then(TrackId::into_provider)),
-            );
-        }
-        Ok(songs)
+            })
+            .buffered(EXPAND_READS)
+            .try_collect()
+            .await?;
+        Ok(batches.into_iter().flatten().collect())
     }
 
     /// The instant mix of an item, as song ids with the seed first.
