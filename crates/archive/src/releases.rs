@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 /// asks past it.
 pub const KEEP: Duration = Duration::from_secs(12 * 60 * 60);
 
+/// How many artist release entries one provider keeps in `cache.sqlite` before evicting the oldest.
+const MAX_ARTISTS: usize = 1_024;
+
 /// One artist's releases as `cache.sqlite` keeps them. Only releases from `since` onwards are
 /// kept, so a wider window reads the artist again.
 #[derive(Serialize, Deserialize)]
@@ -128,7 +131,7 @@ pub async fn gather(
         }
     }
     if !stored.is_empty() {
-        tokio::task::spawn_blocking(move || remember(&cache, &stored, wanted.started))
+        tokio::task::spawn_blocking(move || remember(&cache, slug, &stored, wanted.started))
             .await
             .ok();
     }
@@ -209,9 +212,9 @@ pub fn remembered(
         .collect())
 }
 
-/// Stores the releases of every artist in `stored` under its key, in one write. It blocks on
-/// sqlite.
-fn remember(cache: &storage::Cache, stored: &[(String, Stored)], started: i64) {
+/// Stores the releases of every artist in `stored` under its key, in one write, then trims the
+/// provider's artist cache to [`MAX_ARTISTS`]. It blocks on sqlite.
+fn remember(cache: &storage::Cache, slug: &str, stored: &[(String, Stored)], started: i64) {
     let entries: Vec<(String, String)> = stored
         .iter()
         .filter_map(|(key, stored)| match serde_json::to_string(stored) {
@@ -223,6 +226,11 @@ fn remember(cache: &storage::Cache, stored: &[(String, Stored)], started: i64) {
         })
         .collect();
     if let Err(error) = cache.write_all_newer(&entries, started) {
+        log::warn!("releases: {error:#}");
+        return;
+    }
+    let prefix = format!("releases-v4/{slug}/");
+    if let Err(error) = cache.trim(&prefix, MAX_ARTISTS) {
         log::warn!("releases: {error:#}");
     }
 }

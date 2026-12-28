@@ -34,7 +34,7 @@ use anyhow::{Result, bail};
 use bytes::Bytes;
 use tokio::sync::watch;
 
-use sealed::Sealed;
+use sealed::{Sealed, SealedRead, SealedWrite};
 
 /// How much has to be in before the decoder is let loose on the spool. At any ordinary bitrate
 /// this is several seconds of audio, and the download outruns playback many times over, so the
@@ -160,6 +160,65 @@ impl Source for reqwest::Response {
     }
 }
 
+/// A backing file handle safe to read and write at explicit offsets from concurrent threads.
+#[derive(Clone)]
+pub(super) struct DiskFile {
+    #[cfg(unix)]
+    file: Arc<File>,
+    #[cfg(not(unix))]
+    file: Arc<Mutex<File>>,
+}
+
+impl DiskFile {
+    pub(super) fn new(file: File) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                file: Arc::new(file),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                file: Arc::new(Mutex::new(file)),
+            }
+        }
+    }
+
+    pub(super) fn read_exact_at(&self, out: &mut [u8], at: u64) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::FileExt::read_exact_at(&*self.file, out, at)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = self
+                .file
+                .lock()
+                .map_err(|_| io::Error::other("the track spool file is poisoned"))?;
+            file.seek(SeekFrom::Start(at))?;
+            file.read_exact(out)
+        }
+    }
+
+    pub(super) fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::FileExt::write_all_at(&*self.file, bytes, at)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Write as _;
+            let mut file = self
+                .file
+                .lock()
+                .map_err(|_| io::Error::other("the track spool file is poisoned"))?;
+            file.seek(SeekFrom::Start(at))?;
+            file.write_all(bytes)
+        }
+    }
+}
+
 /// The bytes of one track that have arrived so far, as a reader would see them. They live in
 /// an unlinked file in the cache directory, which goes away with the last handle to it and is
 /// sealed when the body is [`Body::confidential`], or in memory when no such file can be made or
@@ -167,6 +226,13 @@ impl Source for reqwest::Response {
 pub struct Spool {
     /// How many bytes have arrived, which is also where the next one goes.
     len: usize,
+    /// One past the furthest byte whose store slot is reserved by an in-flight async append.
+    /// Equals `len` when idle; for a ring buffer, advancing this before releasing the lock keeps
+    /// readers off slots being overwritten.
+    reserved_len: usize,
+    /// Incremented on every in-place [`Self::write_at`], so async store transitions notice
+    /// concurrent rewrites made while the spool lock was released.
+    rewrites: u64,
     /// The body length the server announced, which a body can size its own bookkeeping by.
     announced: Option<usize>,
     /// For a stream that never ends, the size of the ring the store is: byte `at` lives at
@@ -177,7 +243,7 @@ pub struct Spool {
 
 /// Where a spool keeps its bytes, each at its place rather than its position in the track.
 enum Store {
-    File(File),
+    File(DiskFile),
     /// A file that holds only ciphertext, for a confidential body. Boxed, since its expanded
     /// key runs to hundreds of bytes.
     Sealed(Box<Sealed>),
@@ -191,7 +257,7 @@ impl Store {
     /// Fills `out` from `place`.
     fn read(&self, place: usize, out: &mut [u8]) -> io::Result<()> {
         match self {
-            Store::File(file) => read_exact_at(file, out, place as u64),
+            Store::File(file) => file.read_exact_at(out, place as u64),
             Store::Sealed(sealed) => sealed.read(place, out),
             Store::Memory(held) => {
                 out.copy_from_slice(&held[place..place + out.len()]);
@@ -204,7 +270,7 @@ impl Store {
     /// Writes `bytes` at `place`. A store in memory grows as it is appended to.
     fn write(&mut self, place: usize, bytes: &[u8]) -> io::Result<()> {
         match self {
-            Store::File(file) => write_all_at(file, bytes, place as u64),
+            Store::File(file) => file.write_all_at(bytes, place as u64),
             Store::Sealed(sealed) => sealed.write(place, bytes),
             Store::Memory(held) if place == held.len() => {
                 held.extend_from_slice(bytes);
@@ -227,14 +293,13 @@ impl Spool {
     /// A spool on disk, sealed when it is `confidential`, or in memory sized for `total` when
     /// the disk will not have one. The track may spool up to `ceiling` bytes, or keeps its last
     /// `ring` bytes when it has one.
+    #[cfg(test)]
     fn new(total: Option<u64>, ceiling: usize, ring: Option<usize>, confidential: bool) -> Self {
-        let store = spool_file().and_then(|file| match confidential {
-            true => Sealed::new(file).map(|sealed| Store::Sealed(Box::new(sealed))),
-            false => Ok(Store::File(file)),
-        });
-        match store {
+        match open_store(confidential) {
             Ok(store) => Self {
                 len: 0,
+                reserved_len: 0,
+                rewrites: 0,
                 announced: announced(total, ceiling),
                 ring,
                 store,
@@ -251,6 +316,20 @@ impl Spool {
         Self::held(total, CEILING, None)
     }
 
+    /// A spool starting in memory sized only for `initial` bytes until the pump attaches its
+    /// disk-backed store off the async runtime thread.
+    fn staging(total: Option<u64>, ceiling: usize, ring: Option<usize>, initial: usize) -> Self {
+        let room = ring.map_or(initial, |ring| initial.min(ring));
+        Self {
+            len: 0,
+            reserved_len: 0,
+            rewrites: 0,
+            announced: announced(total, ceiling),
+            ring,
+            store: Store::Memory(Vec::with_capacity(room)),
+        }
+    }
+
     /// A spool in memory that reserves the known body length or enough for preroll. The initial
     /// reservation respects the default ceiling and the ring size.
     fn held(total: Option<u64>, ceiling: usize, ring: Option<usize>) -> Self {
@@ -258,6 +337,8 @@ impl Spool {
         let room = ring.map_or(room, |ring| room.min(ring));
         Self {
             len: 0,
+            reserved_len: 0,
+            rewrites: 0,
             announced: announced(total, ceiling),
             ring,
             store: Store::Memory(Vec::with_capacity(room.min(CEILING))),
@@ -281,7 +362,8 @@ impl Spool {
     /// The oldest byte still kept: zero, unless a stream that never ends has let go of what came
     /// before.
     pub fn start(&self) -> usize {
-        self.ring.map_or(0, |ring| self.len.saturating_sub(ring))
+        self.ring
+            .map_or(0, |ring| self.reserved_len.saturating_sub(ring))
     }
 
     /// Fills `out` from position `at`. Asking for anything past what has arrived, or for what a
@@ -320,6 +402,7 @@ impl Spool {
     /// file write fails, moves the spool into memory and writes the replacement there.
     pub fn write_at(&mut self, at: usize, bytes: &[u8]) -> io::Result<()> {
         self.check(at, bytes.len())?;
+        self.rewrites = self.rewrites.wrapping_add(1);
         self.put_or_hold(at, bytes)
     }
 
@@ -330,6 +413,7 @@ impl Spool {
         let (at, bytes) = (self.len + skip, &bytes[skip..]);
         self.put_or_hold(at, bytes)?;
         self.len = at + bytes.len();
+        self.reserved_len = self.reserved_len.max(self.len);
         Ok(())
     }
 
@@ -346,8 +430,14 @@ impl Spool {
         }
         log::warn!("playback: cannot spool to disk, buffering in memory: {error}");
         let kept = self.ring.map_or(self.len, |ring| self.len.min(ring));
+        let [a, b] = self.runs(at, bytes.len());
+        let in_flight = self.reserved_len.saturating_sub(self.len);
+        let [c, d] = match in_flight > 0 {
+            true => self.runs(self.len, in_flight),
+            false => [(0, 0); 2],
+        };
         let mut held = vec![0; kept];
-        for span in uncovered(kept, self.runs(at, bytes.len())) {
+        for span in uncovered(kept, &[a, b, c, d]) {
             if let Err(read_error) = self.store.read(span.start, &mut held[span.start..span.end]) {
                 self.store = Store::Broken;
                 return Err(read_error);
@@ -422,6 +512,7 @@ impl<B: Body> Shared<B> {
             .map_err(|_| io::Error::other("the track buffer is poisoned"))
     }
 
+    #[cfg(test)]
     fn finish(&self, failed: Option<String>) {
         if let Ok(mut state) = self.state.lock() {
             let mut tail = Vec::new();
@@ -481,7 +572,8 @@ impl<B: Body> Stream<B> {
     /// counts the head too.
     pub fn seeded(head: &[u8], source: impl Source, total: Option<u64>, body: B) -> Self {
         let (ceiling, ring) = (body.ceiling(), body.window());
-        let mut spool = Spool::new(total, ceiling, ring, body.confidential());
+        let confidential = body.confidential();
+        let mut spool = Spool::staging(total, ceiling, ring, head.len());
         let failed = match head.is_empty() {
             true => None,
             false => spool
@@ -502,7 +594,12 @@ impl<B: Body> Stream<B> {
         });
         let (progress, arrived) = watch::channel(head.len());
         if !complete {
-            tokio::spawn(pump(source, Arc::downgrade(&shared), progress));
+            tokio::spawn(pump(
+                source,
+                Arc::downgrade(&shared),
+                progress,
+                confidential,
+            ));
         }
         Self { shared, arrived }
     }
@@ -677,67 +774,419 @@ impl<B: Body> WeakStream<B> {
     }
 }
 
+/// What an off-lock async append needs to write on the blocking pool.
+enum AppendPlan {
+    File {
+        file: DiskFile,
+        runs: [(usize, usize); 2],
+    },
+    Sealed(Box<SealedWrite>),
+}
+
+/// What an off-lock memory fallback needs to read back from disk after a write failure.
+enum FallbackRead {
+    File {
+        file: DiskFile,
+        spans: Vec<Range<usize>>,
+    },
+    Sealed(Box<SealedRead>),
+}
+
 /// Pulls the body into the spool, one chunk at a time, and stops as soon as nothing is left
-/// that could read it.
+/// that could read it. Creating the backing file and writing chunks run on Tokio's blocking pool
+/// without holding the spool lock so the single-threaded engine runtime and readers never stall.
 async fn pump<S: Source, B: Body>(
     mut source: S,
     weak: Weak<Shared<B>>,
     progress: watch::Sender<usize>,
+    confidential: bool,
 ) {
+    let mut opening = Some(tokio::task::spawn_blocking(move || {
+        open_store(confidential)
+    }));
     let mut staged = Vec::new();
+    let mut scratch = Vec::new();
     loop {
         let chunk = match source.chunk().await {
             Ok(Some(chunk)) => chunk,
             Ok(None) => {
                 if let Some(shared) = weak.upgrade() {
-                    shared.finish(None);
+                    if let Some(task) = opening.take() {
+                        attach_disk_store(&shared, task).await;
+                    }
+                    finish_async(&shared, None, &mut staged, &mut scratch, &progress).await;
+                } else {
+                    progress.send_modify(|_| {});
                 }
-                progress.send_modify(|_| {});
                 return;
             }
             Err(error) => {
                 log::warn!("playback: the stream broke: {error:#}");
                 if let Some(shared) = weak.upgrade() {
-                    shared.finish(Some(format!("{error:#}")));
+                    finish_async(
+                        &shared,
+                        Some(format!("{error:#}")),
+                        &mut staged,
+                        &mut scratch,
+                        &progress,
+                    )
+                    .await;
+                } else {
+                    progress.send_modify(|_| {});
                 }
-                progress.send_modify(|_| {});
                 return;
             }
         };
         let Some(shared) = weak.upgrade() else {
             return;
         };
-        let filled = {
+        if let Some(task) = opening.take() {
+            attach_disk_store(&shared, task).await;
+        }
+        let over_ceiling = {
             let Ok(mut state) = shared.state.lock() else {
                 return;
             };
             let Buffered { spool, body, .. } = &mut *state;
             let ceiling = body.ceiling();
-            if body.window().is_none()
+            let too_long = body.window().is_none()
                 && spool
                     .len()
                     .checked_add(chunk.len())
-                    .is_none_or(|end| end > ceiling)
-            {
-                drop(state);
-                shared.finish(Some(format!("the track is longer than {ceiling} bytes")));
-                progress.send_modify(|_| {});
-                return;
+                    .is_none_or(|end| end > ceiling);
+            if !too_long {
+                staged.clear();
+                body.feed(&chunk, &mut staged);
             }
-            staged.clear();
-            body.feed(&chunk, &mut staged);
-            if let Err(error) = spool.append(&staged) {
-                drop(state);
+            too_long.then_some(ceiling)
+        };
+        if let Some(ceiling) = over_ceiling {
+            finish_async(
+                &shared,
+                Some(format!("the track is longer than {ceiling} bytes")),
+                &mut staged,
+                &mut scratch,
+                &progress,
+            )
+            .await;
+            return;
+        }
+        let filled = match append_async(&shared, &mut staged, &mut scratch).await {
+            Ok(filled) => filled,
+            Err(error) => {
                 log::warn!("playback: cannot keep the track: {error}");
-                shared.finish(Some(format!("cannot keep the track: {error}")));
-                progress.send_modify(|_| {});
+                finish_async(
+                    &shared,
+                    Some(format!("cannot keep the track: {error}")),
+                    &mut staged,
+                    &mut scratch,
+                    &progress,
+                )
+                .await;
                 return;
             }
-            spool.len()
         };
         shared.filled.notify_all();
         progress.send(filled).ok();
     }
+}
+
+/// Moves a staging in-memory spool onto the disk-backed store opened by `task`, copying any
+/// seeded head bytes onto disk off the async runtime thread and without holding the spool lock.
+async fn attach_disk_store<B: Body>(
+    shared: &Arc<Shared<B>>,
+    task: tokio::task::JoinHandle<io::Result<Store>>,
+) {
+    let mut disk = match task.await {
+        Ok(Ok(store)) => store,
+        Ok(Err(error)) => {
+            log::warn!("playback: cannot spool to disk, buffering in memory: {error}");
+            return;
+        }
+        Err(error) => {
+            log::warn!("playback: cannot spool to disk, buffering in memory: {error}");
+            return;
+        }
+    };
+    for _ in 0..2 {
+        let snapshot = {
+            let Ok(mut state) = shared.state.lock() else {
+                return;
+            };
+            let spool = &mut state.spool;
+            let Store::Memory(held) = &spool.store else {
+                return;
+            };
+            if held.is_empty() {
+                spool.store = disk;
+                return;
+            }
+            (held.clone(), spool.rewrites, spool.len)
+        };
+        let (bytes, rewrites, len) = snapshot;
+        let written = tokio::task::spawn_blocking(move || {
+            let result = disk.write(0, &bytes);
+            (disk, result)
+        })
+        .await;
+        let Ok((written_disk, Ok(()))) = written else {
+            log::warn!("playback: cannot spool to disk, buffering in memory");
+            return;
+        };
+        disk = written_disk;
+        let Ok(mut state) = shared.state.lock() else {
+            return;
+        };
+        let spool = &mut state.spool;
+        if matches!(spool.store, Store::Memory(_)) && spool.rewrites == rewrites && spool.len == len
+        {
+            spool.store = disk;
+            return;
+        }
+    }
+}
+
+/// Appends `staged` to `shared`'s spool, offloading any disk write and sealing to Tokio's
+/// blocking pool while releasing `shared.state` so readers can continue reading committed bytes.
+async fn append_async<B: Body>(
+    shared: &Arc<Shared<B>>,
+    staged: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> io::Result<usize> {
+    if staged.is_empty() {
+        return Ok(shared
+            .state
+            .lock()
+            .map(|state| state.spool.len())
+            .unwrap_or(0));
+    }
+    let prepared = {
+        let mut state = shared.held()?;
+        let spool = &mut state.spool;
+        if matches!(spool.store, Store::Memory(_) | Store::Broken) {
+            spool.append(staged)?;
+            return Ok(spool.len());
+        }
+        let skip = spool
+            .ring
+            .map_or(0, |ring| staged.len().saturating_sub(ring));
+        let at = spool
+            .len
+            .checked_add(skip)
+            .ok_or_else(|| io::Error::other("the track spool length overflowed"))?;
+        let write_len = staged.len() - skip;
+        let new_len = at
+            .checked_add(write_len)
+            .ok_or_else(|| io::Error::other("the track spool length overflowed"))?;
+        let runs = spool.runs(at, write_len);
+        let plan = match &mut spool.store {
+            Store::File(file) => AppendPlan::File {
+                file: file.clone(),
+                runs,
+            },
+            Store::Sealed(sealed) => AppendPlan::Sealed(Box::new(sealed.reserve_write(runs))),
+            Store::Memory(_) | Store::Broken => unreachable!(),
+        };
+        spool.reserved_len = new_len;
+        (skip, at, new_len, runs, plan)
+    };
+    let (skip, at, new_len, runs, plan) = prepared;
+    let payload = std::mem::take(staged);
+    let work_scratch = std::mem::take(scratch);
+    let (result, payload, work_scratch, plan) = tokio::task::spawn_blocking(move || {
+        let mut work_scratch = work_scratch;
+        let slice = &payload[skip..];
+        let result = match &plan {
+            AppendPlan::File { file, runs } => write_runs(file, *runs, slice),
+            AppendPlan::Sealed(sealed) => sealed.execute(slice, &mut work_scratch),
+        };
+        (result, payload, work_scratch, plan)
+    })
+    .await
+    .map_err(|error| io::Error::other(format!("cannot write to the track spool: {error}")))?;
+    *staged = payload;
+    *scratch = work_scratch;
+
+    let write_error = {
+        let mut state = shared.held()?;
+        let spool = &mut state.spool;
+        match (result, &mut spool.store) {
+            (Ok(()), Store::File(_)) => {
+                spool.len = new_len;
+                return Ok(new_len);
+            }
+            (Ok(()), Store::Sealed(sealed)) => {
+                if let AppendPlan::Sealed(write) = &plan {
+                    sealed.commit_write(write);
+                }
+                spool.len = new_len;
+                return Ok(new_len);
+            }
+            (_, Store::Memory(_)) => {
+                spool.put(at, &staged[skip..])?;
+                spool.len = new_len;
+                return Ok(new_len);
+            }
+            (_, Store::Broken) => {
+                spool.reserved_len = spool.len;
+                return Err(io::Error::other("the track spool lost its backing file"));
+            }
+            (Err(error), Store::Sealed(sealed)) => {
+                if let AppendPlan::Sealed(write) = &plan {
+                    sealed.fail_write(write);
+                }
+                error
+            }
+            (Err(error), Store::File(_)) => error,
+        }
+    };
+
+    log::warn!("playback: cannot spool to disk, buffering in memory: {write_error}");
+    fallback_to_memory(shared, at, new_len, runs, &staged[skip..]).await
+}
+
+/// Moves a disk-backed spool into memory after an async append failed, reading untouched spans
+/// off the async runtime thread and applying `bytes` at `at`.
+async fn fallback_to_memory<B: Body>(
+    shared: &Arc<Shared<B>>,
+    at: usize,
+    new_len: usize,
+    runs: [(usize, usize); 2],
+    bytes: &[u8],
+) -> io::Result<usize> {
+    loop {
+        let (kept, rewrites, read_plan) = {
+            let mut state = shared.held()?;
+            let spool = &mut state.spool;
+            match &spool.store {
+                Store::Memory(_) => {
+                    spool.put(at, bytes)?;
+                    spool.len = new_len;
+                    return Ok(new_len);
+                }
+                Store::Broken => {
+                    spool.reserved_len = spool.len;
+                    return Err(io::Error::other("the track spool lost its backing file"));
+                }
+                Store::File(file) => {
+                    let kept = spool.ring.map_or(spool.len, |ring| spool.len.min(ring));
+                    let spans = uncovered(kept, &runs);
+                    (
+                        kept,
+                        spool.rewrites,
+                        FallbackRead::File {
+                            file: file.clone(),
+                            spans,
+                        },
+                    )
+                }
+                Store::Sealed(sealed) => {
+                    let kept = spool.ring.map_or(spool.len, |ring| spool.len.min(ring));
+                    let spans = uncovered(kept, &runs);
+                    match sealed.prepare_read(&spans) {
+                        Ok(read) => (kept, spool.rewrites, FallbackRead::Sealed(Box::new(read))),
+                        Err(error) => {
+                            spool.store = Store::Broken;
+                            spool.reserved_len = spool.len;
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+        };
+
+        let restored = tokio::task::spawn_blocking(move || {
+            let mut held = vec![0; kept];
+            match read_plan {
+                FallbackRead::File { file, spans } => {
+                    for span in spans {
+                        file.read_exact_at(&mut held[span.start..span.end], span.start as u64)?;
+                    }
+                }
+                FallbackRead::Sealed(read) => read.read_into(&mut held)?,
+            }
+            Ok::<Vec<u8>, io::Error>(held)
+        })
+        .await
+        .map_err(|error| io::Error::other(format!("cannot read the track spool: {error}")))?;
+
+        let mut state = shared.held()?;
+        let spool = &mut state.spool;
+        match (&spool.store, restored) {
+            (Store::Memory(_), _) => {
+                spool.put(at, bytes)?;
+                spool.len = new_len;
+                return Ok(new_len);
+            }
+            (Store::Broken, _) => {
+                spool.reserved_len = spool.len;
+                return Err(io::Error::other("the track spool lost its backing file"));
+            }
+            (_, Err(read_error)) => {
+                spool.store = Store::Broken;
+                spool.reserved_len = spool.len;
+                return Err(read_error);
+            }
+            (_, Ok(held)) => {
+                if spool.rewrites != rewrites {
+                    continue;
+                }
+                spool.store = Store::Memory(held);
+                spool.put(at, bytes)?;
+                spool.len = new_len;
+                return Ok(new_len);
+            }
+        }
+    }
+}
+
+/// Flushes any buffered bytes from the body, writes them off-lock and marks the stream complete.
+async fn finish_async<B: Body>(
+    shared: &Arc<Shared<B>>,
+    failed: Option<String>,
+    staged: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+    progress: &watch::Sender<usize>,
+) {
+    staged.clear();
+    if let Ok(mut state) = shared.state.lock() {
+        state.body.flush(staged);
+    }
+    let flushed = match staged.is_empty() {
+        true => Ok(None),
+        false => append_async(shared, staged, scratch).await.map(Some),
+    };
+    let final_len = {
+        let Ok(mut state) = shared.state.lock() else {
+            shared.filled.notify_all();
+            progress.send_modify(|_| {});
+            return;
+        };
+        if state.failed.is_none() {
+            state.failed = failed.or_else(|| flushed.as_ref().err().map(ToString::to_string));
+        }
+        state.complete = true;
+        state.spool.len()
+    };
+    shared.filled.notify_all();
+    if let Ok(Some(len)) = flushed {
+        progress.send(len).ok();
+    } else {
+        progress.send(final_len).ok();
+    }
+}
+
+/// Writes `bytes` into `file` across up to two store runs.
+fn write_runs(file: &DiskFile, runs: [(usize, usize); 2], bytes: &[u8]) -> io::Result<()> {
+    let mut done = 0;
+    for (place, len) in runs {
+        if len == 0 {
+            continue;
+        }
+        file.write_all_at(&bytes[done..done + len], place as u64)?;
+        done += len;
+    }
+    Ok(())
 }
 
 /// A cursor over a `Stream`. Reading past what has arrived blocks the caller until more does,
@@ -757,13 +1206,13 @@ impl<B: Body> Reader<B> {
     fn place(&self, at: u64) -> u64 {
         match at < self.head as u64 {
             true => at,
-            false => self.from as u64 + (at - self.head as u64),
+            false => (self.from as u64).saturating_add(at - self.head as u64),
         }
     }
 
     /// A length in the file, as this cursor presents it.
     fn presented(&self, length: usize) -> u64 {
-        self.head as u64 + length.saturating_sub(self.from) as u64
+        (self.head as u64).saturating_add(length.saturating_sub(self.from) as u64)
     }
 
     /// The end of the track: the announced length, or the final length once the download ends.
@@ -774,7 +1223,7 @@ impl<B: Body> Reader<B> {
         };
         loop {
             if let Some(total) = state.total {
-                return self.presented(total as usize);
+                return self.presented(usize::try_from(total).unwrap_or(usize::MAX));
             }
             if state.complete {
                 return self.presented(state.spool.len());
@@ -816,8 +1265,9 @@ impl<B: Body> Read for Reader<B> {
                     true => out.len().min(self.head - self.at as usize),
                     false => out.len(),
                 };
-                let start = self.place(self.at) as usize;
-                let end = (start + wanted).min(self.place(limit) as usize);
+                let start = usize::try_from(self.place(self.at)).unwrap_or(usize::MAX);
+                let bound = usize::try_from(self.place(limit)).unwrap_or(usize::MAX);
+                let end = start.saturating_add(wanted).min(bound);
                 // A round trip to a CDM can take seconds, and the download must not wait on it.
                 // Anything may move while the lock is let go, a ring included, so the read
                 // starts over once the job has settled.
@@ -830,12 +1280,14 @@ impl<B: Body> Read for Reader<B> {
                     continue;
                 }
                 spool.read_at(start, &mut out[..end - start])?;
-                self.at += (end - start) as u64;
+                self.at = self.at.saturating_add((end - start) as u64);
                 return Ok(end - start);
             }
             let ending = total
-                .map(|total| self.presented(total as usize))
-                .is_some_and(|total| self.at + body.tail() >= total && self.at < total);
+                .map(|total| self.presented(usize::try_from(total).unwrap_or(usize::MAX)))
+                .is_some_and(|total| {
+                    self.at.saturating_add(body.tail()) >= total && self.at < total
+                });
             if let Some(failed) = &state.failed {
                 return Err(io::Error::other(failed.clone()));
             }
@@ -866,25 +1318,26 @@ impl<B: Body> Seek for Reader<B> {
             SeekFrom::Current(delta) => i128::from(self.at) + i128::from(delta),
             SeekFrom::End(delta) => i128::from(self.end()) + i128::from(delta),
         };
-        if target < 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cannot seek before the start",
-            ));
-        }
-        self.at = target as u64;
+        let Ok(at) = u64::try_from(target) else {
+            let reason = match target < 0 {
+                true => "cannot seek before the start",
+                false => "cannot seek past the end of addressable space",
+            };
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
+        };
+        self.at = at;
         Ok(self.at)
     }
 }
 
 /// Subtracts the store-offset runs being overwritten from `0..kept`, leaving only the untouched
 /// spans that must be read off disk when falling back to memory.
-fn uncovered(kept: usize, skip: [(usize, usize); 2]) -> Vec<Range<usize>> {
+fn uncovered(kept: usize, skip: &[(usize, usize)]) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     if kept > 0 {
         ranges.push(0..kept);
     }
-    for (start, len) in skip {
+    for &(start, len) in skip {
         let cut_start = start.min(kept);
         let cut_end = start.saturating_add(len).min(kept);
         if cut_start >= cut_end {
@@ -915,6 +1368,15 @@ fn announced(total: Option<u64>, ceiling: usize) -> Option<usize> {
         .filter(|total| *total <= ceiling)
 }
 
+/// Opens a fresh disk-backed store, sealed when `confidential`.
+fn open_store(confidential: bool) -> io::Result<Store> {
+    let file = DiskFile::new(spool_file()?);
+    match confidential {
+        true => Sealed::new(file).map(|sealed| Store::Sealed(Box::new(sealed))),
+        false => Ok(Store::File(file)),
+    }
+}
+
 /// A file in Sonora's cache directory with no name, so nothing is left behind however the
 /// process ends.
 fn spool_file() -> io::Result<File> {
@@ -923,30 +1385,6 @@ fn spool_file() -> io::Result<File> {
         .join("sonora");
     std::fs::create_dir_all(&folder)?;
     tempfile::tempfile_in(folder)
-}
-
-#[cfg(unix)]
-fn read_exact_at(file: &File, out: &mut [u8], at: u64) -> io::Result<()> {
-    std::os::unix::fs::FileExt::read_exact_at(file, out, at)
-}
-
-#[cfg(unix)]
-fn write_all_at(file: &File, bytes: &[u8], at: u64) -> io::Result<()> {
-    std::os::unix::fs::FileExt::write_all_at(file, bytes, at)
-}
-
-/// Every caller holds the spool's lock, so moving the shared cursor cannot race another read.
-#[cfg(not(unix))]
-fn read_exact_at(mut file: &File, out: &mut [u8], at: u64) -> io::Result<()> {
-    file.seek(SeekFrom::Start(at))?;
-    file.read_exact(out)
-}
-
-#[cfg(not(unix))]
-fn write_all_at(mut file: &File, bytes: &[u8], at: u64) -> io::Result<()> {
-    use std::io::Write as _;
-    file.seek(SeekFrom::Start(at))?;
-    file.write_all(bytes)
 }
 
 #[cfg(test)]
@@ -1095,9 +1533,11 @@ mod tests {
     fn sealed(file: File, ring: Option<usize>) -> Spool {
         Spool {
             len: 0,
+            reserved_len: 0,
+            rewrites: 0,
             announced: None,
             ring,
-            store: Store::Sealed(Box::new(Sealed::new(file).unwrap())),
+            store: Store::Sealed(Box::new(Sealed::new(DiskFile::new(file)).unwrap())),
         }
     }
 
@@ -1184,7 +1624,7 @@ mod tests {
             panic!("a confidential spool is sealed on disk");
         };
         let mut disk = vec![0; clear.len()];
-        read_exact_at(&sealed.file, &mut disk, 0).unwrap();
+        sealed.file.read_exact_at(&mut disk, 0).unwrap();
 
         let agreeing = disk.iter().zip(&clear).filter(|(a, b)| a == b).count();
         assert!(
@@ -1210,7 +1650,7 @@ mod tests {
         spool.write_at(1, &[9, 9]).unwrap();
         if let Store::Sealed(sealed) = &mut spool.store {
             // The same file, but one that can no longer be written, as a full disk leaves it.
-            sealed.file = File::open(named.path()).unwrap();
+            sealed.file = DiskFile::new(File::open(named.path()).unwrap());
         }
         spool.append(&[5, 6]).unwrap();
         assert!(matches!(spool.store, Store::Memory(_)));
@@ -1227,7 +1667,7 @@ mod tests {
         let mut spool = sealed(named.reopen().unwrap(), None);
         spool.append(&initial).unwrap();
         if let Store::Sealed(sealed) = &mut spool.store {
-            sealed.file = File::open(named.path()).unwrap();
+            sealed.file = DiskFile::new(File::open(named.path()).unwrap());
         }
         spool.write_at(1024, &replacement).unwrap();
         assert!(matches!(spool.store, Store::Memory(_)));
@@ -1247,7 +1687,7 @@ mod tests {
         // Replace with an empty read-only file: both the write and reading untouched spans fail.
         let empty = tempfile::NamedTempFile::new().unwrap();
         if let Store::Sealed(sealed) = &mut spool.store {
-            sealed.file = File::open(empty.path()).unwrap();
+            sealed.file = DiskFile::new(File::open(empty.path()).unwrap());
         }
         assert!(spool.append(&[14, 15, 16, 17]).is_err());
         assert!(matches!(spool.store, Store::Broken));
@@ -1346,5 +1786,61 @@ mod tests {
         go.send(()).unwrap();
         let read = reading.join().unwrap();
         assert_eq!(read, [&b"opened"[..], &[0; 10]].concat());
+    }
+
+    #[test]
+    fn seeking_past_u64_max_is_rejected_without_wrapping() {
+        let stream = stream(Plain, Some(100));
+        finish(&stream, None);
+        let mut reader = stream.reader();
+        reader.seek(SeekFrom::Start(u64::MAX - 5)).unwrap();
+        let error = reader.seek(SeekFrom::Current(10)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(reader.at, u64::MAX - 5);
+
+        // Spliced reader near u64::MAX does not wrap on place/read.
+        let mut spliced = stream.spliced(4, 16);
+        spliced.seek(SeekFrom::Start(u64::MAX)).unwrap();
+        assert_eq!(spliced.place(u64::MAX), u64::MAX);
+        assert_eq!(spliced.read(&mut [0u8; 8]).unwrap(), 0);
+    }
+
+    #[test]
+    fn pumping_plain_and_confidential_seeded_streams_on_current_thread_runtime() {
+        struct Secret;
+        impl Body for Secret {
+            fn confidential(&self) -> bool {
+                true
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for confidential in [false, true] {
+                let (send, recv) = tokio::sync::mpsc::unbounded_channel();
+                send.send(Bytes::from_static(b"world!")).unwrap();
+                drop(send);
+                let out = match confidential {
+                    false => {
+                        let stream = Stream::seeded(b"hello ", Chunks(recv), Some(12), Plain);
+                        stream.finished().await;
+                        let mut out = Vec::new();
+                        stream.reader().read_to_end(&mut out).unwrap();
+                        out
+                    }
+                    true => {
+                        let stream = Stream::seeded(b"hello ", Chunks(recv), Some(12), Secret);
+                        stream.finished().await;
+                        let mut out = Vec::new();
+                        stream.reader().read_to_end(&mut out).unwrap();
+                        out
+                    }
+                };
+                assert_eq!(out, b"hello world!");
+            }
+        });
     }
 }

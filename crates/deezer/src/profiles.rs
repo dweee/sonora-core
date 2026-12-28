@@ -1,8 +1,11 @@
 //! The pages of Deezer accounts. The gateway answers who an account is and the first rows of
 //! everything it shows, and the public api the longer lists behind them.
 
+use std::collections::HashSet;
+
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
+use music::answer::{self, MOST_ENTRIES};
 use music::features::{AccountFollows, Circles, Profiles};
 use music::{
     Circle, Contributor, Follower, GenreItem, Page, Pages, Playlist, SHELF, UserDetail, UserShelf,
@@ -134,21 +137,40 @@ impl Circles for DeezerClient {
         let path = format!("/user/{}/{side}", escape::component(user_id));
         let client = self.clone();
         tokio::spawn(async move {
+            let mut seen_next = HashSet::new();
             for index in (0..).step_by(CIRCLE_PAGE) {
+                if index >= MOST_ENTRIES {
+                    sink.send(Err(answer::endless())).await.ok();
+                    return;
+                }
                 let page = client
                     .public(&format!("{path}?index={index}&limit={CIRCLE_PAGE}"))
                     .await
                     .context("cannot list the accounts around a deezer one");
                 // a page leaves out accounts Deezer has closed, so only a missing link to the
                 // next one ends the list
-                let more = page.as_ref().is_ok_and(|page| page["next"].is_string());
+                let next = page
+                    .as_ref()
+                    .ok()
+                    .and_then(|page| page["next"].as_str())
+                    .map(str::to_owned);
+                let repeated = next
+                    .as_ref()
+                    .is_some_and(|url| !seen_next.insert(url.clone()));
                 let page = page.map(|page| {
                     let rows = wire::rows(&page);
                     let total =
                         wire::number(&page, &["total"]).map_or(rows.len(), |all| all as usize);
                     circle_page(rows, total)
                 });
-                if sink.send(page).await.is_err() || !more {
+                if sink.send(page).await.is_err() {
+                    return;
+                }
+                if repeated {
+                    sink.send(Err(answer::endless())).await.ok();
+                    return;
+                }
+                if next.is_none() {
                     return;
                 }
             }

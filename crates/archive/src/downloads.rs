@@ -7,9 +7,9 @@ use anyhow::{Context as _, Result};
 use logic::downloads::downloadable;
 use logic::pages::Collection;
 use music::{Album, AlbumDetail, ItemId, Playlist, PlaylistDetail, Track};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use storage::Database;
+use storage::{Database, Pooled};
 
 /// An album or playlist that was downloaded whole, kept with its tracks so its page opens with
 /// no network.
@@ -61,9 +61,9 @@ impl Store {
         Self { database }
     }
 
-    fn open(&self) -> Result<Connection> {
+    fn open(&self) -> Result<Pooled> {
         self.database
-            .open()
+            .pooled()
             .context("cannot open the downloads list")
     }
 
@@ -117,17 +117,22 @@ impl Store {
     /// Lists tracks to download, each with whether it was asked for on its own. One already listed
     /// keeps its place and stays asked for on its own.
     pub fn enlist(&self, provider: &str, rows: &[(String, bool)]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
         let mut connection = self.open()?;
         let transaction = connection.transaction()?;
         let now = now();
-        for (id, single) in rows {
-            transaction.execute(
+        {
+            let mut statement = transaction.prepare_cached(
                 "INSERT INTO downloads (provider, track_id, single, done, added_at)
                  VALUES (?1, ?2, ?3, 0, ?4)
                  ON CONFLICT (provider, track_id)
                  DO UPDATE SET single = single OR excluded.single",
-                params![provider, id, single, now],
             )?;
+            for (id, single) in rows {
+                statement.execute(params![provider, id, single, now])?;
+            }
         }
         transaction.commit()?;
         Ok(())
@@ -144,13 +149,19 @@ impl Store {
 
     /// Takes tracks off the list.
     pub fn forget(&self, provider: &str, ids: &[String]) -> Result<()> {
-        let connection = self.open()?;
-        for id in ids {
-            connection.execute(
-                "DELETE FROM downloads WHERE provider = ? AND track_id = ?",
-                params![provider, id],
-            )?;
+        if ids.is_empty() {
+            return Ok(());
         }
+        let mut connection = self.open()?;
+        let transaction = connection.transaction()?;
+        {
+            let mut statement = transaction
+                .prepare_cached("DELETE FROM downloads WHERE provider = ? AND track_id = ?")?;
+            for id in ids {
+                statement.execute(params![provider, id])?;
+            }
+        }
+        transaction.commit()?;
         Ok(())
     }
 

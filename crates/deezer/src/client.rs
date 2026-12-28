@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use engine::Loudness;
 use futures::stream::{self, StreamExt as _};
 use jiff::civil::Date;
+use music::answer::{self, Bounded as _, MOST_ENTRIES};
 use music::cover::{self, CoverLimits};
 use music::features::{
     CollectionRadio, IsrcLookup, NewReleases, PlaylistCovers, PlaylistOrder, Radio,
@@ -126,6 +127,16 @@ const APPEARANCES: u32 = 100;
 const FEATURED_ROLE: u32 = 5;
 
 const PORTRAIT_LIMIT: usize = 24;
+/// The most artist portraits kept in memory before the cache starts over.
+const PORTRAITS: usize = 4_096;
+/// The most Flow cards kept in memory before the cache starts over.
+const FLOWS: usize = 512;
+/// How long opening a connection may take before giving up.
+const CONNECT: Duration = Duration::from_secs(10);
+/// How long a response may go without a byte before the server counts as gone.
+const STALL: Duration = Duration::from_secs(30);
+/// The most pages read for one album's tracks before giving up on a runaway listing.
+const ALBUM_SONG_PAGES: usize = 100;
 /// How many related artists lend their albums to a thin rail, and how many albums each
 /// lends.
 const SIMILAR_ARTISTS: usize = 6;
@@ -327,6 +338,8 @@ impl DeezerClient {
     fn unopened(arl: &str) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (X11; Linux x86_64; rv:142.0) Gecko/20100101 Firefox/142.0")
+            .connect_timeout(CONNECT)
+            .read_timeout(STALL)
             .build()
             .context("cannot build the deezer http client")?;
         let client = Self {
@@ -368,7 +381,7 @@ impl DeezerClient {
             .context("cannot reach the deezer gateway for deezer.ping")?;
         self.adopt_cookies(response.headers()).await;
         let text = response
-            .text()
+            .text_within()
             .await
             .context("cannot read the deezer gateway answer")?;
         let answer: Value = serde_json::from_str(&text)
@@ -517,7 +530,7 @@ impl DeezerClient {
             .context("cannot reach deezer's login")?
             .error_for_status()
             .context("deezer refused the arl login")?
-            .json()
+            .json_within()
             .await
             .context("deezer's login answered no json")?;
         wire::text(&answer, &["jwt"])
@@ -550,7 +563,7 @@ impl DeezerClient {
             .context("cannot reach deezer's upload")?
             .error_for_status()
             .context("deezer refused the picture")?
-            .json()
+            .json_within()
             .await
             .context("deezer's upload answered no json")?;
         match &answer["error"] {
@@ -597,7 +610,7 @@ impl DeezerClient {
             .context("cannot reach deezer's pipe")?
             .error_for_status()
             .context("deezer's pipe refused the request")?
-            .json()
+            .json_within()
             .await
             .context("deezer's pipe answered no json")
     }
@@ -697,7 +710,7 @@ impl DeezerClient {
         }
         self.adopt_cookies(response.headers()).await;
         let text = response
-            .text()
+            .text_within()
             .await
             .context("cannot read the deezer gateway answer")?;
         let answer: Value = serde_json::from_str(&text)
@@ -757,23 +770,38 @@ impl DeezerClient {
                 None => session.jar.remove(&name),
             };
         }
-        if let Some(arl) = arl
-            && arl != session.arl
-        {
-            log::debug!("deezer: the gateway handed out a new arl");
-            if let Some(stored) = auth::load()
-                && stored.arl == session.arl
-                && let Err(error) = auth::store(&auth::Credentials {
-                    arl: arl.clone(),
-                    profile: stored.profile,
-                })
-            {
-                log::warn!("deezer: cannot store the renewed session: {error:#}");
+        let renewed = match arl {
+            Some(arl) if arl != session.arl => {
+                log::debug!("deezer: the gateway handed out a new arl");
+                let previous = std::mem::replace(&mut session.arl, arl.clone());
+                Some((previous, arl))
             }
-            session.arl = arl;
-        }
+            _ => None,
+        };
         if let Some(sid) = sid {
             session.sid = sid;
+        }
+        drop(session);
+        if let Some((previous, arl)) = renewed {
+            let stored = tokio::task::spawn_blocking(move || {
+                if let Some(stored) = auth::load()
+                    && stored.arl == previous
+                {
+                    auth::store(&auth::Credentials {
+                        arl,
+                        profile: stored.profile,
+                    })?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+            match stored {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    log::warn!("deezer: cannot store the renewed session: {error:#}")
+                }
+                Err(error) => log::warn!("deezer: cannot store the renewed session: {error}"),
+            }
         }
     }
 
@@ -796,7 +824,10 @@ impl DeezerClient {
                     format!("deezer api {path} stayed busy through {RETRIES} retries")
                 });
             }
-            let wait = BACKOFF * 2u32.pow(attempt);
+            let base = BACKOFF * 2u32.pow(attempt);
+            let jitter =
+                Duration::from_millis(fastrand::u64(0..=(base.as_millis() as u64 / 4).max(1)));
+            let wait = base + jitter;
             log::debug!(
                 "deezer: {path} refused with code {code}, asking again in {}ms",
                 wait.as_millis()
@@ -839,7 +870,7 @@ impl DeezerClient {
             return Err(Busy(response.status().as_u16().into()).into());
         }
         let text = response
-            .text()
+            .text_within()
             .await
             .context("cannot read the deezer api answer")?;
         let answer: Value = serde_json::from_str(&text)
@@ -940,8 +971,11 @@ impl DeezerClient {
 
     async fn album_songs(&self, album_id: &str) -> Result<Vec<Track>> {
         let mut tracks = Vec::new();
-        let mut offset = 0;
-        loop {
+        let mut offset = 0usize;
+        for _ in 0..ALBUM_SONG_PAGES {
+            if offset >= MOST_ENTRIES {
+                return Err(answer::endless());
+            }
             let path = format!(
                 "/album/{}/tracks?index={offset}&limit={RELEASE_SONGS}",
                 escape::component(album_id)
@@ -950,11 +984,19 @@ impl DeezerClient {
             let listed = page["data"].as_array().map_or(0, Vec::len);
             let total = wire::number(&page, &["total"]).unwrap_or(0) as usize;
             tracks.extend(wire::track_list(&page));
-            offset += listed;
-            if listed == 0 || offset >= total {
+            if listed == 0 {
+                return Ok(tracks);
+            }
+            let next = offset.saturating_add(listed);
+            if next == offset {
+                return Err(answer::endless());
+            }
+            offset = next;
+            if offset >= total {
                 return Ok(tracks);
             }
         }
+        Err(answer::endless())
     }
 
     /// Up to `limit` of what the artist put out, as Deezer lists it, which credits no artist.
@@ -1046,6 +1088,9 @@ impl DeezerClient {
             if let GenreItem::Playlist(playlist) = item
                 && playlist.id.as_str().starts_with(wire::FLOW)
             {
+                if flows.len() >= FLOWS {
+                    flows.clear();
+                }
                 flows.insert(playlist.id.to_string(), playlist.clone());
             }
         }
@@ -1240,7 +1285,7 @@ impl DeezerClient {
             .send()
             .await
             .context("cannot reach the deezer media api")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the deezer media api answer")?;
         let entry = &answer["data"][0];
@@ -1520,7 +1565,12 @@ impl MusicApi for DeezerClient {
             else {
                 continue;
             };
-            lock(&self.inner.portraits).insert(id.clone(), cover.clone());
+            let mut portraits = lock(&self.inner.portraits);
+            if portraits.len() >= PORTRAITS {
+                portraits.clear();
+            }
+            portraits.insert(id.clone(), cover.clone());
+            drop(portraits);
             images.insert(id, cover);
         }
         Ok(images)

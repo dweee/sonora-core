@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow};
+use music::answer::Bounded as _;
 use music::{Page, Pages, SignInFailure, SignInProblem, Throttled, Track};
 use reqwest::{Method, StatusCode, header};
 use serde_json::Value;
@@ -165,7 +166,10 @@ impl SoundCloudClient {
         inner.user = user.clone();
         inner.since = Some(since);
         inner.credentials.get_mut().user = Some(user);
-        auth::store(&*client.inner.credentials.read().await, since)?;
+        let stored = client.inner.credentials.read().await.clone();
+        tokio::task::spawn_blocking(move || auth::store(&stored, since))
+            .await
+            .context("cannot store soundcloud credentials")??;
         Ok((client, me))
     }
 
@@ -432,7 +436,7 @@ impl SoundCloudClient {
                 if method != Method::GET {
                     log::debug!("soundcloud: {} {} went through", method, shown(path));
                 }
-                let text = response.text().await.with_context(|| {
+                let text = response.text_within().await.with_context(|| {
                     format!("cannot read soundcloud's answer for {}", shown(path))
                 })?;
                 if text.trim().is_empty() {
@@ -453,7 +457,7 @@ impl SoundCloudClient {
                 .and_then(|after| after.to_str().ok()?.parse().ok())
                 .map_or(Duration::from_secs(2), Duration::from_secs)
                 .min(SLOW_DOWN_CEILING);
-            let text = response.text().await.unwrap_or_default();
+            let text = response.text_within().await.unwrap_or_default();
             if status == StatusCode::FORBIDDEN && (protected || text.contains("captcha-delivery")) {
                 let url = serde_json::from_str::<Value>(&text)
                     .ok()
@@ -518,6 +522,7 @@ impl SoundCloudClient {
             if status == StatusCode::TOO_MANY_REQUESTS {
                 if !slowed {
                     slowed = true;
+                    let wait = jitter(wait).min(SLOW_DOWN_CEILING);
                     log::debug!("soundcloud: slowed down for {}ms", wait.as_millis());
                     tokio::time::sleep(wait).await;
                     continue;
@@ -526,7 +531,7 @@ impl SoundCloudClient {
                     .with_context(|| format!("soundcloud is slowing down {}", shown(path)));
             }
             if status.is_server_error() && method == Method::GET && tries < TRIES {
-                tokio::time::sleep(Duration::from_millis(400 * u64::from(tries))).await;
+                tokio::time::sleep(jitter(Duration::from_millis(400 * u64::from(tries)))).await;
                 continue;
             }
             return Err(anyhow!("soundcloud answered {status} for {}", shown(path)));
@@ -578,33 +583,42 @@ impl SoundCloudClient {
         {
             return;
         }
-        let mut credentials = self.inner.credentials.write().await;
-        let before = credentials.datadome();
-        if !credentials.absorb(headers) {
-            return;
-        }
-        if credentials.datadome() != before {
-            log::debug!("soundcloud: datadome renewed its cookie");
-        }
-        self.persist(&credentials);
+        let updated = {
+            let mut credentials = self.inner.credentials.write().await;
+            let before = credentials.datadome();
+            if !credentials.absorb(headers) {
+                return;
+            }
+            if credentials.datadome() != before {
+                log::debug!("soundcloud: datadome renewed its cookie");
+            }
+            credentials.clone()
+        };
+        self.persist(updated).await;
     }
 
     /// Keeps the `datadome` cookie a check handed over, in the session and on disk.
     async fn keep(&self, cookie: &str) {
-        let mut credentials = self.inner.credentials.write().await;
-        credentials
-            .cookies
-            .insert(auth::DATADOME.to_owned(), cookie.to_owned());
-        self.persist(&credentials);
+        let updated = {
+            let mut credentials = self.inner.credentials.write().await;
+            credentials
+                .cookies
+                .insert(auth::DATADOME.to_owned(), cookie.to_owned());
+            credentials.clone()
+        };
+        self.persist(updated).await;
     }
 
     /// Writes the session to disk, once SoundCloud has accepted it.
-    fn persist(&self, credentials: &Credentials) {
+    async fn persist(&self, credentials: Credentials) {
         let Some(since) = self.inner.since else {
             return;
         };
-        if let Err(error) = auth::store(credentials, since) {
-            log::warn!("soundcloud: {error:#}");
+        let stored = tokio::task::spawn_blocking(move || auth::store(&credentials, since)).await;
+        match stored {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::warn!("soundcloud: {error:#}"),
+            Err(error) => log::warn!("soundcloud: cannot store the session: {error}"),
         }
     }
 
@@ -718,6 +732,12 @@ impl SoundCloudClient {
         log::warn!("soundcloud: {last:#}");
         Err(last)
     }
+}
+
+/// Adds up to 25% random jitter to a retry delay so concurrent calls do not retry in lockstep.
+fn jitter(base: Duration) -> Duration {
+    let spread = (base.as_millis() as u64 / 4).max(1);
+    base + Duration::from_millis(fastrand::u64(0..=spread))
 }
 
 /// The shared http client: a browser's agent, since DataDome scores the request against the

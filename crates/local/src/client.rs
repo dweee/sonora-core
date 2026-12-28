@@ -84,13 +84,15 @@ struct Batch {
 
 impl PendingSaves {
     /// Asks for `id` to end up saved or not, writing it with whatever else arrives within
-    /// `COALESCE` through `write`, which takes the ids and whether they are saved. A later call
-    /// for the same id within the window replaces this one.
+    /// `COALESCE` into `store` under `kind`, after `expand` turns each batch into the ids to
+    /// write. A later call for the same id within the window replaces this one.
     async fn settle(
         &self,
         id: &str,
         saved: bool,
-        write: impl Fn(&[String], bool) -> Result<()>,
+        store: Store,
+        kind: Starred,
+        expand: impl Fn(&[String], bool) -> Vec<String>,
     ) -> Result<()> {
         let mut done = {
             let mut batch = self.0.lock().unwrap();
@@ -115,7 +117,16 @@ impl PendingSaves {
             let ids = |part: Vec<(String, bool)>| -> Vec<String> {
                 part.into_iter().map(|(id, _)| id).collect()
             };
-            let result = write(&ids(star), true).and_then(|()| write(&ids(unstar), false));
+            let star = expand(&ids(star), true);
+            let unstar = expand(&ids(unstar), false);
+            let result = tokio::task::spawn_blocking(move || {
+                store
+                    .set_starred(kind, &star, true)
+                    .and_then(|()| store.set_starred(kind, &unstar, false))
+            })
+            .await
+            .context("cannot update local favorites")
+            .and_then(|result| result);
             outcome.send_replace(Some(result.map_err(|error| format!("{error:#}"))));
         }
         let result = done
@@ -264,32 +275,30 @@ impl LocalClient {
             .map_or_else(|| id.to_owned(), |album| album.id.to_string())
     }
 
-    /// Saves or unsaves the tracks `track_ids` in one write. Unsaving also clears the old ids a
-    /// move left behind.
-    fn write_tracks_saved(&self, track_ids: &[String], saved: bool) -> Result<()> {
-        let ids: Vec<String> = track_ids
+    /// Expands track ids for saving or unsaving. Unsaving also clears the old ids a move left
+    /// behind.
+    fn expand_tracks_saved(&self, track_ids: &[String], saved: bool) -> Vec<String> {
+        track_ids
             .iter()
             .map(|id| self.current_id(id))
             .flat_map(|id| match saved {
                 true => vec![id],
                 false => self.aliases(&id, false),
             })
-            .collect();
-        self.store.set_starred(Starred::Tracks, &ids, saved)
+            .collect()
     }
 
-    /// Saves or unsaves the albums `album_ids` in one write. Unsaving also clears the old ids a
-    /// moved folder left behind.
-    fn write_albums_saved(&self, album_ids: &[String], saved: bool) -> Result<()> {
-        let ids: Vec<String> = album_ids
+    /// Expands album ids for saving or unsaving. Unsaving also clears the old ids a moved folder
+    /// left behind.
+    fn expand_albums_saved(&self, album_ids: &[String], saved: bool) -> Vec<String> {
+        album_ids
             .iter()
             .map(|id| self.current_album_id(id))
             .flat_map(|id| match saved {
                 true => vec![id],
                 false => self.aliases(&id, true),
             })
-            .collect();
-        self.store.set_starred(Starred::Albums, &ids, saved)
+            .collect()
     }
 
     /// Old IDs written by a scan's previous client belong to the same removal, unless reused.
@@ -627,9 +636,13 @@ impl MusicApi for LocalClient {
 
     async fn set_track_saved(&self, track_id: &str, saved: bool) -> Result<()> {
         self.pending_tracks
-            .settle(&self.current_id(track_id), saved, |ids, saved| {
-                self.write_tracks_saved(ids, saved)
-            })
+            .settle(
+                &self.current_id(track_id),
+                saved,
+                self.store.clone(),
+                Starred::Tracks,
+                |ids, saved| self.expand_tracks_saved(ids, saved),
+            )
             .await
     }
 
@@ -739,9 +752,13 @@ impl MusicApi for LocalClient {
 
     async fn set_album_saved(&self, album_id: &str, saved: bool) -> Result<()> {
         self.pending_albums
-            .settle(&self.current_album_id(album_id), saved, |ids, saved| {
-                self.write_albums_saved(ids, saved)
-            })
+            .settle(
+                &self.current_album_id(album_id),
+                saved,
+                self.store.clone(),
+                Starred::Albums,
+                |ids, saved| self.expand_albums_saved(ids, saved),
+            )
             .await
     }
 
@@ -763,9 +780,13 @@ impl MusicApi for LocalClient {
 
     async fn set_artist_saved(&self, artist_id: &str, saved: bool) -> Result<()> {
         self.pending_artists
-            .settle(artist_id, saved, |ids, saved| {
-                self.store.set_starred(Starred::Artists, ids, saved)
-            })
+            .settle(
+                artist_id,
+                saved,
+                self.store.clone(),
+                Starred::Artists,
+                |ids, _| ids.to_vec(),
+            )
             .await
     }
 

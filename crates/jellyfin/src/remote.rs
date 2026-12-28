@@ -29,8 +29,12 @@ use crate::wire;
 const ROSTER_EVERY: Duration = Duration::from_secs(10);
 /// Sessions that have not been heard from for this long are left off the device list.
 const ACTIVE_WITHIN: u64 = 960;
-/// How long to wait before opening the WebSocket again after it closed.
-const RECONNECT: Duration = Duration::from_secs(5);
+/// How long opening the WebSocket may take before timing out.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Initial wait before opening the WebSocket again after it closed.
+const RECONNECT_BASE: Duration = Duration::from_secs(5);
+/// Longest wait before opening the WebSocket again after repeated failures.
+const RECONNECT_CAP: Duration = Duration::from_secs(60);
 /// How often to say the socket is alive before the server first says how often it wants it.
 const KEEP_ALIVE: Duration = Duration::from_secs(30);
 /// How far a volume step from a remote moves the volume.
@@ -315,11 +319,18 @@ struct Notice {
 /// Keeps the WebSocket open while the device is listed, opening it again whenever it closes,
 /// and turns what it carries into commands and library changes.
 async fn listen(client: JellyfinClient, out: UnboundedSender<Event>, shared: Arc<Shared>) {
+    let mut backoff = RECONNECT_BASE;
     loop {
-        if let Err(error) = socket(&client, &out, &shared).await {
+        let mut connected = false;
+        if let Err(error) = socket(&client, &out, &shared, &mut connected).await {
             log::info!("jellyfin: the remote control socket closed: {error:#}");
         }
-        tokio::time::sleep(RECONNECT).await;
+        if connected {
+            backoff = RECONNECT_BASE;
+        }
+        let jitter = Duration::from_millis(fastrand::u64(0..=(backoff.as_millis() as u64 / 2)));
+        tokio::time::sleep(backoff + jitter).await;
+        backoff = (backoff * 2).min(RECONNECT_CAP);
     }
 }
 
@@ -327,6 +338,7 @@ async fn socket(
     client: &JellyfinClient,
     out: &UnboundedSender<Event>,
     shared: &Shared,
+    connected: &mut bool,
 ) -> Result<()> {
     let address = client.server().replacen("http", "ws", 1) + "/socket";
     let mut request = address
@@ -340,9 +352,12 @@ async fn socket(
             .parse()
             .context("cannot put the token in the socket request")?,
     );
-    let (mut socket, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .context("cannot open the jellyfin socket")?;
+    let (mut socket, _) =
+        tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request))
+            .await
+            .context("cannot open the jellyfin socket in time")?
+            .context("cannot open the jellyfin socket")?;
+    *connected = true;
     log::info!("jellyfin: listening for remote control");
     let mut beat = tokio::time::interval(KEEP_ALIVE);
     beat.tick().await;

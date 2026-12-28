@@ -2,7 +2,7 @@ mod cache;
 
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -49,6 +49,8 @@ const SCHEMA: &str = "
         played_at INTEGER NOT NULL,
         PRIMARY KEY (scope, provider, track_id, played_at)
     );
+    CREATE INDEX IF NOT EXISTS forgotten_plays_scope_time
+        ON forgotten_plays (scope, played_at DESC);
     CREATE TABLE IF NOT EXISTS play_horizons (
         scope TEXT PRIMARY KEY,
         cleared_at INTEGER NOT NULL
@@ -130,6 +132,14 @@ const SCHEMA: &str = "
         position INTEGER NOT NULL
     );";
 
+/// The app-state database every part of the app shares, so they share its connections too.
+static STANDARD: LazyLock<Database> = LazyLock::new(|| {
+    let data = dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("sonora");
+    Database::at(data.join("state.sqlite"))
+});
+
 #[derive(Clone)]
 pub struct Database {
     file: Arc<File>,
@@ -137,10 +147,7 @@ pub struct Database {
 
 impl Database {
     pub fn standard() -> Self {
-        let data = dirs::data_local_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("sonora");
-        Self::at(data.join("state.sqlite"))
+        STANDARD.clone()
     }
 
     pub fn at(path: PathBuf) -> Self {
@@ -149,12 +156,19 @@ impl Database {
         }
     }
 
-    /// Opens `state.sqlite` in write-ahead mode with `synchronous=NORMAL`, so a commit appends to
-    /// the log without an fsync and readers never wait on a writer. A commit survives the app
-    /// crashing, and only a power loss can drop the last few. A file that could not switch to
-    /// write-ahead mode keeps full syncs, since its rollback journal is unsafe without them.
+    /// Opens a fresh connection to `state.sqlite`, configured in write-ahead mode with
+    /// `synchronous=NORMAL`, so a commit appends to the log without an fsync and readers never
+    /// wait on a writer. A commit survives the app crashing, and only a power loss can drop the
+    /// last few. A file that could not switch to write-ahead mode keeps full syncs, since its
+    /// rollback journal is unsafe without them.
     pub fn open(&self) -> Result<Connection> {
         self.file.connect()
+    }
+
+    /// Borrows a pooled connection to `state.sqlite` so repeated short operations reuse the same
+    /// handle and prepared statements without re-opening or re-configuring SQLite.
+    pub fn pooled(&self) -> Result<Pooled> {
+        self.file.pooled()
     }
 }
 
@@ -203,6 +217,7 @@ impl File {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("cannot create the {} directory", self.what))?;
         }
+        keep_private(&self.path);
         let connection = self.open()?;
         // The journal mode is stored in the file, so switching once per process is enough. A
         // switch that fails leaves the rollback journal in place.
@@ -249,7 +264,6 @@ impl File {
     }
 
     fn open(&self) -> Result<Connection> {
-        keep_private(&self.path);
         let connection =
             Connection::open(&self.path).with_context(|| format!("cannot open {}", self.what))?;
         connection
@@ -366,6 +380,30 @@ mod tests {
         for file in &files {
             let mode = metadata(file).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{}", file.display());
+        }
+        remove_dir_all(folder).ok();
+    }
+
+    #[test]
+    fn database_pooled_reuses_connections() {
+        let folder = std::env::temp_dir().join(format!("sonora-pool-{}", std::process::id()));
+        create_dir_all(&folder).unwrap();
+        let db = Database::at(folder.join("state.sqlite"));
+        {
+            let conn = db.pooled().unwrap();
+            conn.execute_batch("CREATE TEMP TABLE probe (x INTEGER);")
+                .unwrap();
+        }
+        {
+            let conn = db.pooled().unwrap();
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_temp_master WHERE name = 'probe'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "second pooled open reused the connection");
         }
         remove_dir_all(folder).ok();
     }

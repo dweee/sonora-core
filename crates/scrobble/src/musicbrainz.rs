@@ -24,6 +24,8 @@ const SPACING: Duration = Duration::from_secs(1);
 /// `Retry-After` asks for, and how many times to ask before giving up. Under load it sheds about
 /// half of all searches.
 const BUSY_WAIT: Duration = Duration::from_secs(1);
+/// The longest a single `Retry-After` or backoff wait may hold a lookup.
+const BUSY_CAP: Duration = Duration::from_secs(15);
 const ATTEMPTS: usize = 5;
 const REQUEST_WAIT: Duration = Duration::from_secs(10);
 /// How far the length of a recording may stray from the play's before it counts as another take.
@@ -293,9 +295,6 @@ async fn track_on(release: &str, recording: &str) -> Result<Option<String>> {
 /// server says it is busy.
 async fn ask<T: DeserializeOwned>(url: &str, query: &[(&str, &str)]) -> Result<T> {
     for attempt in 0..ATTEMPTS {
-        if attempt > 0 {
-            tokio::time::sleep(BUSY_WAIT).await;
-        }
         turn().await;
         let answer = super::http()
             .get(url)
@@ -306,6 +305,19 @@ async fn ask<T: DeserializeOwned>(url: &str, query: &[(&str, &str)]) -> Result<T
             .await
             .context("cannot reach musicbrainz")?;
         if answer.status() == StatusCode::SERVICE_UNAVAILABLE {
+            if attempt + 1 < ATTEMPTS {
+                let retry_after = answer
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()?.trim().parse::<u64>().ok())
+                    .map(Duration::from_secs);
+                let base = retry_after
+                    .unwrap_or_else(|| BUSY_WAIT * 2u32.pow(attempt as u32))
+                    .min(BUSY_CAP);
+                let jitter =
+                    Duration::from_millis(fastrand::u64(0..=(base.as_millis() as u64 / 4).max(1)));
+                tokio::time::sleep((base + jitter).min(BUSY_CAP)).await;
+            }
             continue;
         }
         return answer

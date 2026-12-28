@@ -66,7 +66,10 @@ impl QobuzProvider {
     /// and the refusal returned, so the listener is told once and the app stops trying it. Any
     /// other failure keeps it, and the app tries again once the network answers.
     async fn restore_stored() -> Result<Option<ProviderSession>> {
-        let Some(stored) = auth::load() else {
+        let Some(stored) = tokio::task::spawn_blocking(auth::load)
+            .await
+            .context("cannot load stored qobuz credentials")?
+        else {
             return Ok(None);
         };
         let token = stored.token.clone();
@@ -78,7 +81,7 @@ impl QobuzProvider {
             Ok(profile) => Ok(Some(session(client, profile))),
             Err(error) if error.is::<Expired>() => {
                 log::warn!("qobuz: the stored sign-in is no longer usable: {error:#}");
-                auth::forget_if(&token);
+                let _ = tokio::task::spawn_blocking(move || auth::forget_if(&token)).await;
                 Err(error.context(SignInFailure(SignInProblem::Credentials)))
             }
             Err(error) => Err(explained(error)),
@@ -88,7 +91,7 @@ impl QobuzProvider {
     /// Opens Qobuz's sign-in page, waits for the browser to come back with a code and trades it
     /// for a session. The browser is told how that went with `message`.
     async fn sign_in_with(prompt: &PromptSink, message: String) -> Result<ProviderSession> {
-        let (app, key) = app::for_sign_in(&music::tls::client(), app::PLAYER)
+        let (app, key) = app::for_sign_in(app::PLAYER)
             .await
             .context("cannot start a qobuz sign-in")?;
         let callback = Callback::listen().await?;
@@ -100,7 +103,7 @@ impl QobuzProvider {
             .await
             .context(SignInFailure(SignInProblem::Cancelled))?;
         log::debug!("qobuz: the browser came back with a code");
-        let signed_in = redeem(api::BASE, app, &visitor.code, &key, auth::store).await;
+        let signed_in = redeem(api::BASE, app, &visitor.code, &key, store_blocking).await;
         // A finished sign-in is already stored, so it must not wait on the browser, where it
         // could still be cancelled.
         let message = signed_in.is_ok().then_some(message);
@@ -210,13 +213,16 @@ fn session(client: QobuzClient, profile: music::UserProfile) -> ProviderSession 
 
 /// Trades `code` for a session and hands the sign-in to `keep` once Qobuz has confirmed whose it
 /// is, so nothing is stored of one that failed or was cancelled on the way.
-async fn redeem(
+async fn redeem<F>(
     base: &str,
     app: App,
     code: &str,
     key: &str,
-    keep: impl FnOnce(&Credentials) -> Result<()>,
-) -> Result<ProviderSession> {
+    keep: impl FnOnce(Credentials) -> F,
+) -> Result<ProviderSession>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
     let http = api::http()?;
     let credentials = api::exchange(&http, base, app, code, key)
         .await
@@ -235,8 +241,16 @@ async fn redeem(
         "qobuz signed in one account and answered for another"
     );
     // the application pair may have been read again on the way
-    keep(&client.credentials())?;
+    keep(client.credentials()).await?;
     Ok(session(client, profile))
+}
+
+/// Writes stored credentials off the async runtime so file locks and `sync_all` never block a
+/// Tokio worker thread.
+async fn store_blocking(credentials: Credentials) -> Result<()> {
+    tokio::task::spawn_blocking(move || auth::store(&credentials))
+        .await
+        .context("cannot store qobuz credentials")?
 }
 
 /// Marks a failure that is Qobuz out of reach, which the app has words of its own for.
@@ -270,8 +284,8 @@ mod tests {
         let mut kept = None;
         let app = credentials().app;
         let signed_in = redeem(&server.base, app, "code", "key", |credentials| {
-            kept = Some(credentials.clone());
-            Ok(())
+            kept = Some(credentials);
+            std::future::ready(Ok(()))
         })
         .await;
         (signed_in, kept)
@@ -322,7 +336,7 @@ mod tests {
         let mut kept = false;
         let signing_in = redeem(&base, credentials().app, "code", "key", |_| {
             kept = true;
-            Ok(())
+            std::future::ready(Ok(()))
         });
         let cancelled = tokio::time::timeout(std::time::Duration::from_millis(50), signing_in);
         assert!(cancelled.await.is_err());

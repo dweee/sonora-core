@@ -27,8 +27,12 @@ impl JellyfinLyrics {
 
     /// A client for the sign-in of the account `slug`, kept until the sign-in changes. This
     /// provider has no session handle, so it reads the same file the session was restored from.
-    fn client(&self, slug: &str) -> Option<JellyfinClient> {
-        let stored = auth::load(slug)?;
+    async fn client(&self, slug: &str) -> Option<JellyfinClient> {
+        let slug = slug.to_owned();
+        let stored = tokio::task::spawn_blocking(move || auth::load(&slug))
+            .await
+            .ok()
+            .flatten()?;
         let mut held = self
             .client
             .lock()
@@ -62,7 +66,7 @@ impl LyricsProvider for JellyfinLyrics {
             return Ok(Vec::new());
         };
         let id = track.id.as_str();
-        let Some(client) = self.client(track.provider) else {
+        let Some(client) = self.client(track.provider).await else {
             return Ok(Vec::new());
         };
         let Some(answer) = client.lyrics(id).await? else {

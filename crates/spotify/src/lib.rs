@@ -42,6 +42,7 @@ pub use spotiffi::auth::finish_renewals;
 pub struct SpotifyProvider {
     account: Arc<auth::Account>,
     browser_confirmation: fn() -> String,
+    open_browser: bool,
 }
 
 impl SpotifyProvider {
@@ -68,6 +69,7 @@ impl SpotifyProvider {
         Self {
             account: Arc::new(auth::Account::new(config)),
             browser_confirmation: String::new,
+            open_browser: true,
         }
     }
 
@@ -78,6 +80,13 @@ impl SpotifyProvider {
     /// Supplies the browser confirmation in the application's current language.
     pub fn with_browser_confirmation(mut self, message: fn() -> String) -> Self {
         self.browser_confirmation = message;
+        self
+    }
+
+    /// Leaves opening the sign-in page to the caller that receives [`music::SignInPrompt::Url`],
+    /// instead of launching the system browser.
+    pub fn without_browser(mut self) -> Self {
+        self.open_browser = false;
         self
     }
 
@@ -190,7 +199,10 @@ impl MusicProvider for SpotifyProvider {
         _input: music::InputSource,
     ) -> Result<ProviderSession> {
         let message = (self.browser_confirmation)();
-        let session = self.account.login(prompt, &message).await?;
+        let session = self
+            .account
+            .login(prompt, &message, self.open_browser)
+            .await?;
         self.session(session).await
     }
 

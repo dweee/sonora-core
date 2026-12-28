@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::Result;
 use ardftsrc::RealtimeResampler;
 use rodio::{ChannelCount, SampleRate, Source};
+use rtrb::{Consumer, Producer, RingBuffer};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::audio::{Chain, PublishedFormat};
@@ -25,6 +26,9 @@ const TAIL_FRAMES: usize = 1024;
 /// How many played-out sample buffers are kept for the next packets. A clear retires the whole
 /// queue at once, so this covers all of it and refilling after a seek allocates nothing.
 const SPARES: usize = QUEUED_CHUNKS + 2;
+/// Capacity of the lock-free return ring carrying played-out buffers back from the audio thread.
+/// Sized well above [`QUEUED_CHUNKS`] so rapid clears never overflow the ring on the callback.
+const SPARES_RING: usize = 128;
 /// How long a blocked write sleeps between looks at the queue.
 const DRAIN_POLL: Duration = Duration::from_millis(10);
 /// How often a watch looks for an output device to come back once none could be opened.
@@ -169,33 +173,80 @@ pub struct Packet {
 }
 
 /// Sample buffers that have played out, handed back to the decoder for its next packets, so
-/// steady playback reuses the same few buffers instead of allocating one per packet. The output
-/// callback only ever tries the lock, so it never waits on the decoder.
+/// steady playback reuses the same few buffers instead of allocating one per packet. The audio
+/// callback pushes finished buffers into a lock-free `rtrb` ring without touching the decoder's
+/// state, so it never contends with [`Self::take`] or frees a buffer on contention.
+struct Spares {
+    /// Reusable buffers held on the decoder thread, capped at [`SPARES`].
+    local: Mutex<Vec<Vec<f32>>>,
+    /// Single-consumer end of the return ring, drained only on the decoder thread.
+    returned: Mutex<Consumer<Vec<f32>>>,
+    /// Producer handle cloned into each [`Chunk`] to return its buffer when it finishes.
+    returner: SpareReturn,
+}
+
+/// Handle a [`Chunk`] uses on the real-time audio callback to return its sample buffer over the
+/// lock-free ring. Only chunks dropping on the audio path touch this producer, so its `try_lock`
+/// never contends with the decoder thread.
 #[derive(Clone)]
-struct Spares(Arc<Mutex<Vec<Vec<f32>>>>);
+struct SpareReturn(Arc<Mutex<Producer<Vec<f32>>>>);
+
+impl SpareReturn {
+    /// Pushes `buffer` onto the lock-free return ring without blocking or allocating.
+    fn keep(&self, buffer: Vec<f32>) {
+        if buffer.capacity() == 0 {
+            return;
+        }
+        if let Ok(mut producer) = self.0.try_lock() {
+            let _ = producer.push(buffer);
+        }
+    }
+}
 
 impl Spares {
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(Vec::with_capacity(SPARES))))
+        let (producer, consumer) = RingBuffer::new(SPARES_RING);
+        Self {
+            local: Mutex::new(Vec::with_capacity(SPARES)),
+            returned: Mutex::new(consumer),
+            returner: SpareReturn(Arc::new(Mutex::new(producer))),
+        }
+    }
+
+    fn returner(&self) -> SpareReturn {
+        self.returner.clone()
+    }
+
+    /// Moves buffers returned by the audio callback into `local`, dropping any beyond [`SPARES`]
+    /// here on the decoder thread rather than on the real-time audio thread.
+    fn drain_returned(&self, local: &mut Vec<Vec<f32>>) {
+        let mut returned = self.returned.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Ok(buffer) = returned.pop() {
+            if local.len() < SPARES {
+                local.push(buffer);
+            }
+        }
     }
 
     /// An empty buffer with room for `wanted` samples, a spare one when there is one.
     fn take(&self, wanted: usize) -> Vec<f32> {
-        let spare = self.0.lock().unwrap_or_else(PoisonError::into_inner).pop();
-        let mut buffer = spare.unwrap_or_default();
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        self.drain_returned(&mut local);
+        let mut buffer = local.pop().unwrap_or_default();
         buffer.clear();
         buffer.reserve(wanted);
         buffer
     }
 
-    /// Keeps `buffer` for a later packet. It is freed instead when the lock is busy or enough
-    /// are kept already, and keeping one never allocates, because the list is sized up front.
+    /// Keeps `buffer` returned on the decoder thread for a later packet, up to [`SPARES`].
     fn keep(&self, buffer: Vec<f32>) {
-        if let Ok(mut spares) = self.0.try_lock()
-            && spares.len() < SPARES
-            && buffer.capacity() > 0
-        {
-            spares.push(buffer);
+        if buffer.capacity() == 0 {
+            return;
+        }
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        self.drain_returned(&mut local);
+        if local.len() < SPARES {
+            local.push(buffer);
         }
     }
 }
@@ -229,7 +280,7 @@ struct Chunk {
     live: Arc<AtomicUsize>,
     /// Whether the chunk still counts in `live`.
     queued: bool,
-    spares: Spares,
+    spares: SpareReturn,
 }
 
 impl Place {
@@ -251,7 +302,7 @@ impl Chunk {
         format: &PublishedFormat,
         cue: &Cue,
         live: &Arc<AtomicUsize>,
-        spares: &Spares,
+        spares: SpareReturn,
     ) -> Self {
         live.fetch_add(1, Ordering::Relaxed);
         Self {
@@ -267,7 +318,7 @@ impl Chunk {
             unreported: 0,
             live: live.clone(),
             queued: true,
-            spares: spares.clone(),
+            spares,
         }
     }
 
@@ -674,7 +725,7 @@ impl Queue {
             &self.format,
             &self.cue,
             &self.live,
-            &self.spares,
+            self.spares.returner(),
         );
         self.player.append(chunk);
         queued
@@ -752,7 +803,7 @@ mod tests {
                     format,
                     &cue,
                     &live,
-                    &spares,
+                    spares.returner(),
                 ));
             };
         let tone = |i: usize| (i as f32 * 0.05).sin();
@@ -869,6 +920,21 @@ mod tests {
         assert_eq!(queue.cut(102), 102);
         assert_eq!(source.take(512).filter(|&sample| sample == 0.5).count(), 2);
         assert_eq!(cue.played(), 103);
+    }
+
+    #[test]
+    fn returned_buffers_are_reused_without_contending_with_take() {
+        let spares = Spares::new();
+        let returner = spares.returner();
+        let buf = spares.take(256);
+        let ptr = buf.as_ptr();
+        // Hold the decoder's local mutex while the audio thread returns a buffer: the lock-free
+        // ring accepts it without blocking or dropping the allocation.
+        let held = spares.local.lock().unwrap();
+        returner.keep(buf);
+        drop(held);
+        let reused = spares.take(256);
+        assert_eq!(reused.as_ptr(), ptr);
     }
 
     /// A player and the chain its queue plays through, as an output opens them.

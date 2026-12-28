@@ -34,6 +34,9 @@ const PADDING: usize = 4096;
 /// at the start of the file reads.
 const SCAN_WINDOW: usize = 16 * 1024;
 
+/// The most bytes of leading ID3v2 tags scanned before giving up on finding an MP3 header.
+const HEADER_CEILING: usize = 16 * 1024 * 1024;
+
 /// What one MPEG layer III frame header says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
@@ -204,8 +207,8 @@ pub fn sync(bytes: &[u8]) -> Option<usize> {
         let Some(frame) = Header::parse(&bytes[at..]) else {
             return false;
         };
-        bytes
-            .get(at + frame.length..)
+        at.checked_add(frame.length)
+            .and_then(|next| bytes.get(next..))
             .and_then(Header::parse)
             .is_some_and(|next| frame.similar(&next))
     })
@@ -215,24 +218,29 @@ pub fn sync(bytes: &[u8]) -> Option<usize> {
 /// after them, and the Xing tag that frame may be. `None` while too little has arrived to say,
 /// and `Some(None)` when no frame turns up close enough behind the tags.
 fn scan(spool: &Spool, length: Duration, size: u64) -> Option<Option<Layout>> {
-    let head = tags(spool)?;
-    let wanted = head + SCAN_WINDOW;
+    let Some(head) = tags(spool)? else {
+        return Some(None);
+    };
+    let Some(wanted) = head.checked_add(SCAN_WINDOW) else {
+        return Some(None);
+    };
     let full = spool.len() >= wanted;
     let window = spool.view(head..spool.len().min(wanted)).ok()?;
     let Some(skip) = sync(&window).filter(|skip| *skip <= PADDING) else {
         return full.then_some(None);
     };
     let frame = Header::parse(&window[skip..])?;
-    let xing = xing(&frame, window.get(skip..skip + frame.length)?);
-    let first = (head + skip) as u64;
+    let frame_end = skip.checked_add(frame.length)?;
+    let xing = xing(&frame, window.get(skip..frame_end)?);
+    let first = head.checked_add(skip)? as u64;
     let toc = xing.flatten().map(|(bytes, entries)| Toc {
         first,
         bytes: bytes
-            .filter(|bytes| *bytes > 0 && first + bytes <= size)
+            .filter(|bytes| *bytes > 0 && first.checked_add(*bytes).is_some_and(|end| end <= size))
             .unwrap_or_else(|| size.saturating_sub(first)),
         entries,
     });
-    let start = first + xing.map_or(0, |_| frame.length as u64);
+    let start = first.saturating_add(xing.map_or(0, |_| frame.length as u64));
     Some(Some(Layout {
         length,
         size,
@@ -243,15 +251,16 @@ fn scan(spool: &Spool, length: Duration, size: u64) -> Option<Option<Layout>> {
 }
 
 /// Where the ID3v2 tags at the start of the file end, or zero without one. `None` while a tag
-/// header has not all arrived.
-fn tags(spool: &Spool) -> Option<usize> {
+/// header has not all arrived, and `Some(None)` when the tag chain overflows or exceeds
+/// [`HEADER_CEILING`].
+fn tags(spool: &Spool) -> Option<Option<usize>> {
     let mut at = 0usize;
     loop {
         let mut header = [0u8; TAG_HEADER];
         spool.read_at(at, &mut header).ok()?;
         let size = &header[6..];
         if &header[..3] != b"ID3" || size.iter().any(|byte| byte & 0x80 != 0) {
-            return Some(at);
+            return Some(Some(at));
         }
         let size = size
             .iter()
@@ -260,7 +269,15 @@ fn tags(spool: &Spool) -> Option<usize> {
             0 => 0,
             _ => TAG_HEADER,
         };
-        at += TAG_HEADER + size + footer;
+        let Some(next) = at
+            .checked_add(TAG_HEADER)
+            .and_then(|at| at.checked_add(size))
+            .and_then(|at| at.checked_add(footer))
+            .filter(|&next| next <= HEADER_CEILING)
+        else {
+            return Some(None);
+        };
+        at = next;
     }
 }
 
@@ -456,5 +473,12 @@ mod tests {
             file.len() as u64 / 4,
             "a stream length past the file is ignored"
         );
+    }
+
+    #[test]
+    fn oversized_id3_tags_are_rejected_without_waiting() {
+        // Syncsafe 28-bit size encoding 0x07f7f7f7 (~256 MiB), far past HEADER_CEILING.
+        let huge_tag = b"ID3\x04\x00\x00\x7f\x7f\x7f\x7f";
+        assert!(matches!(laid_out(huge_tag, 100), Some(None)));
     }
 }

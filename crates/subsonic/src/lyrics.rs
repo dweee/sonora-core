@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use lyrics::lrc;
 use music::{
@@ -33,8 +33,12 @@ impl SubsonicLyrics {
 
     /// A client for the sign-in of the account `slug`, kept until the credentials change. This
     /// provider has no session handle, so it reads the same file the session was restored from.
-    fn client(&self, slug: &str) -> Result<Option<SubsonicClient>> {
-        let Some(stored) = auth::load(slug) else {
+    async fn client(&self, slug: &str) -> Result<Option<SubsonicClient>> {
+        let slug = slug.to_owned();
+        let Some(stored) = tokio::task::spawn_blocking(move || auth::load(&slug))
+            .await
+            .context("cannot load subsonic credentials")?
+        else {
             return Ok(None);
         };
         let identity = identity(&stored);
@@ -80,7 +84,7 @@ impl LyricsProvider for SubsonicLyrics {
             return Ok(Vec::new());
         };
         let id = track.id.as_str();
-        let Some(client) = self.client(track.provider)? else {
+        let Some(client) = self.client(track.provider).await? else {
             return Ok(Vec::new());
         };
         let sheets = match client.lyrics_by_song(id).await {

@@ -77,15 +77,23 @@ impl LocalProvider {
                 .is_some_and(|paths| !paths.is_empty() && paths.iter().all(&active))
                 && scanned.albums.iter().any(|album| album.id.as_str() == to)
         });
-        let store = store::Store::new(self.database.clone());
-        store.reconcile(&scanned.report, &scanned.tracks)?;
-        match store.missing_tracks(&scanned.tracks, &roots) {
-            Ok(0) => {}
-            Ok(missing) => {
-                log::info!("local: {missing} playlist or favorite songs point to missing files")
+        let database = self.database.clone();
+        let scanned = tokio::task::spawn_blocking(move || -> Result<scan::Scanned> {
+            let store = store::Store::new(database);
+            store.reconcile(&scanned.report, &scanned.tracks)?;
+            match store.missing_tracks(&scanned.tracks, &roots) {
+                Ok(0) => {}
+                Ok(missing) => {
+                    log::info!("local: {missing} playlist or favorite songs point to missing files")
+                }
+                Err(error) => {
+                    log::warn!("local: cannot check missing music references: {error:#}")
+                }
             }
-            Err(error) => log::warn!("local: cannot check missing music references: {error:#}"),
-        }
+            Ok(scanned)
+        })
+        .await
+        .context("local reconcile task panicked")??;
         let client = Arc::new(client::LocalClient::new(
             scanned,
             self.database.clone(),

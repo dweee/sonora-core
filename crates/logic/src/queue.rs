@@ -983,17 +983,23 @@ impl<O: Provenance> Order<O> {
     /// Drops the coming songs `uids` for good, so neither a shuffle nor a reset brings them back. The
     /// current song and what already played stay.
     pub fn leave_out(&mut self, uids: &[String]) {
-        let heard: HashSet<String> = self
+        if uids.is_empty() {
+            return;
+        }
+        let drop_uids: HashSet<&str> = uids.iter().map(String::as_str).collect();
+        let heard: HashSet<&str> = self
             .past
             .iter()
             .chain(self.current.as_ref())
-            .map(|entry| entry.uid.clone())
+            .map(|entry| entry.uid.as_str())
             .collect();
         let before = self.upcoming.len() + self.source.len();
         // shuffle lines up played songs again under their own uid, so upcoming is sifted alone
-        self.upcoming.retain(|entry| !uids.contains(&entry.uid));
-        self.source
-            .retain(|entry| heard.contains(&entry.uid) || !uids.contains(&entry.uid));
+        self.upcoming
+            .retain(|entry| !drop_uids.contains(entry.uid.as_str()));
+        self.source.retain(|entry| {
+            heard.contains(entry.uid.as_str()) || !drop_uids.contains(entry.uid.as_str())
+        });
         if before != self.upcoming.len() + self.source.len() {
             self.changed();
         }
@@ -1003,7 +1009,14 @@ impl<O: Provenance> Order<O> {
         if ids.is_empty() {
             return false;
         }
-        let matches = |entry: &Entry<O>| entry.track.id.as_ref().is_some_and(|id| ids.contains(id));
+        let remove: HashSet<&TrackId> = ids.iter().collect();
+        let matches = |entry: &Entry<O>| {
+            entry
+                .track
+                .id
+                .as_ref()
+                .is_some_and(|id| remove.contains(id))
+        };
         let current_removed = self.current.as_ref().is_some_and(matches);
         if sift(
             &mut self.past,
@@ -1183,7 +1196,7 @@ impl<O: Provenance> Order<O> {
         let origin = self.origin().or_else(|| self.context_origin()).cloned();
         let old_past = std::mem::take(&mut self.past);
         let old_upcoming: Vec<_> = self.upcoming.drain(..).collect();
-        let (earlier, left_past, mut known, left_upcoming, beyond) = match reach {
+        let (earlier, left_past, known, left_upcoming, beyond) = match reach {
             Reach::Reported {
                 past: shown_past,
                 upcoming: shown_upcoming,
@@ -1223,10 +1236,15 @@ impl<O: Provenance> Order<O> {
             }
         };
         // the occurrence a track of the window stands for here, when the queue has one
-        let mut matched = |track: &Track| {
-            let index = known.iter().position(|entry| entry.track.id == track.id)?;
-            Some(known.remove(index))
-        };
+        let mut by_id: HashMap<Option<TrackId>, VecDeque<Entry<O>>> =
+            HashMap::with_capacity(known.len());
+        for entry in known {
+            by_id
+                .entry(entry.track.id.clone())
+                .or_default()
+                .push_back(entry);
+        }
+        let mut matched = |track: &Track| by_id.get_mut(&track.id)?.pop_front();
         let past_len = past.len();
         let mut entries: Vec<_> = past
             .into_iter()
@@ -1566,36 +1584,28 @@ impl<O: Provenance> Order<O> {
         if rows.iter().copied().eq(at..at + rows.len()) {
             return;
         }
-        let moved: Vec<Entry<O>> = rows
-            .iter()
-            .rev()
-            .map(|&row| self.upcoming.remove(row).expect("rows were checked"))
-            .collect();
-        for (offset, entry) in moved.into_iter().rev().enumerate() {
-            self.upcoming.insert(at + offset, entry);
+        let mut moved = Vec::with_capacity(rows.len());
+        let mut kept = Vec::with_capacity(self.upcoming.len() - rows.len());
+        let mut pick = rows.iter().copied().peekable();
+        for (index, entry) in self.upcoming.drain(..).enumerate() {
+            match pick.next_if_eq(&index) {
+                Some(_) => moved.push(entry),
+                None => kept.push(entry),
+            }
         }
-        let run = at..at + rows.len();
         // The run lands in one gap, so the entries around that gap decide its kind for all of
         // it, exactly as they do for a single move: the run itself is not part of the stretch
         // it joins.
-        let joins = joins_manual(
-            self.upcoming
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| !run.contains(index))
-                .map(|(_, entry)| entry),
-            at,
-        );
+        let joins = joins_manual(kept.iter(), at);
+        let has_after = kept[at..]
+            .iter()
+            .any(|entry| entry.kind != QueueKind::Suggested);
+        let last_in_moved = moved
+            .iter()
+            .rposition(|entry| entry.kind != QueueKind::Suggested);
         let mut unqueued = HashSet::new();
-        for position in run {
-            let in_body = self
-                .upcoming
-                .iter()
-                .skip(position + 1)
-                .any(|entry| entry.kind != QueueKind::Suggested);
-            let Some(entry) = self.upcoming.get_mut(position) else {
-                continue;
-            };
+        for (offset, entry) in moved.iter_mut().enumerate() {
+            let in_body = has_after || last_in_moved.is_some_and(|last| last > offset);
             entry.kind = match (joins, entry.kind) {
                 (true, _) => QueueKind::Queued,
                 (false, QueueKind::Queued) => QueueKind::Context,
@@ -1606,6 +1616,10 @@ impl<O: Provenance> Order<O> {
                 unqueued.insert(entry.uid.clone());
             }
         }
+        let tail = kept.split_off(at);
+        self.upcoming.extend(kept);
+        self.upcoming.extend(moved);
+        self.upcoming.extend(tail);
         self.source.retain(|kept| !unqueued.contains(&kept.uid));
         self.changed();
     }
@@ -1643,13 +1657,28 @@ impl<O: Provenance> Order<O> {
         } = taken;
         // A reset or shuffle may have restored the same occurrence already. Identities
         // distinguish those from separate additions of the same song.
-        let restoring: HashSet<_> = removed
+        let restoring: HashSet<&str> = removed
             .iter()
             .filter(|taken| !taken.played)
-            .map(|taken| &taken.entry.uid)
+            .map(|taken| taken.entry.uid.as_str())
             .collect();
         self.upcoming
-            .retain(|entry| !restoring.contains(&entry.uid));
+            .retain(|entry| !restoring.contains(entry.uid.as_str()));
+        let has_played = removed.iter().any(|taken| taken.played);
+        let mut past_uids: HashSet<String> =
+            self.past.iter().map(|entry| entry.uid.clone()).collect();
+        let mut all_uids: HashSet<String> = match has_played {
+            true => self
+                .past
+                .iter()
+                .chain(self.current.as_ref())
+                .chain(self.upcoming.iter())
+                .map(|entry| entry.uid.clone())
+                .collect(),
+            false => HashSet::new(),
+        };
+        let mut past_ops: Vec<(usize, Entry<O>)> = Vec::new();
+        let mut upcoming_ops: Vec<(usize, Entry<O>)> = Vec::new();
         for Removed {
             entry,
             index,
@@ -1658,20 +1687,26 @@ impl<O: Provenance> Order<O> {
         } in removed.into_iter().rev()
         {
             if played {
-                if self.position(&entry.uid).is_none() {
-                    self.past.insert(index.min(self.past.len()), entry);
+                if all_uids.insert(entry.uid.clone()) {
+                    past_uids.insert(entry.uid.clone());
+                    past_ops.push((index, entry));
                 }
                 continue;
             }
             if (entry.recommended && self.shuffle != Shuffle::Smart)
                 || (entry.kind == QueueKind::Suggested && batch != self.suggested)
                 || self.current_uid() == Some(&entry.uid)
-                || self.past.iter().any(|played| played.uid == entry.uid)
+                || past_uids.contains(&entry.uid)
             {
                 continue;
             }
-            self.upcoming.insert(index.min(self.upcoming.len()), entry);
+            if has_played {
+                all_uids.insert(entry.uid.clone());
+            }
+            upcoming_ops.push((index, entry));
         }
+        apply_restores_vec(&mut self.past, past_ops);
+        apply_restores_deque(&mut self.upcoming, upcoming_ops);
         self.changed();
         if let Some(station) = station.filter(|_| self.station.is_none()) {
             self.follow(station);
@@ -1810,6 +1845,68 @@ fn named<'a, O>(entries: &[Entry<O>], window: impl Iterator<Item = &'a Track>) -
             named
         })
         .collect()
+}
+
+/// Applies `(index, entry)` insertions in order to `target` in linear time when indices are
+/// non-increasing and within bounds (as produced by `clear_upcoming` and single removals),
+/// falling back to direct inserts otherwise.
+fn apply_restores_vec<T>(target: &mut Vec<T>, ops: Vec<(usize, T)>) {
+    if ops.is_empty() {
+        return;
+    }
+    let non_increasing = ops[0].0 <= target.len() && ops.windows(2).all(|w| w[0].0 >= w[1].0);
+    if !non_increasing {
+        for (index, item) in ops {
+            let at = index.min(target.len());
+            target.insert(at, item);
+        }
+        return;
+    }
+    let mut existing = std::mem::take(target);
+    let mut reversed = Vec::with_capacity(existing.len() + ops.len());
+    for (index, item) in ops {
+        while existing.len() > index {
+            if let Some(tail) = existing.pop() {
+                reversed.push(tail);
+            }
+        }
+        reversed.push(item);
+    }
+    while let Some(head) = existing.pop() {
+        reversed.push(head);
+    }
+    reversed.reverse();
+    *target = reversed;
+}
+
+/// Applies `(index, entry)` insertions in order to `target` in linear time when indices are
+/// non-increasing and within bounds, falling back to direct inserts otherwise.
+fn apply_restores_deque<T>(target: &mut VecDeque<T>, ops: Vec<(usize, T)>) {
+    if ops.is_empty() {
+        return;
+    }
+    let non_increasing = ops[0].0 <= target.len() && ops.windows(2).all(|w| w[0].0 >= w[1].0);
+    if !non_increasing {
+        for (index, item) in ops {
+            let at = index.min(target.len());
+            target.insert(at, item);
+        }
+        return;
+    }
+    let mut existing = std::mem::take(target);
+    let mut reversed = Vec::with_capacity(existing.len() + ops.len());
+    for (index, item) in ops {
+        while existing.len() > index {
+            if let Some(tail) = existing.pop_back() {
+                reversed.push(tail);
+            }
+        }
+        reversed.push(item);
+    }
+    while let Some(head) = existing.pop_back() {
+        reversed.push(head);
+    }
+    *target = reversed.into_iter().rev().collect();
 }
 
 /// Makes a fresh identity for a newly queued occurrence, never for a change of position.
@@ -2545,5 +2642,99 @@ mod tests {
         order.rewind();
 
         assert_eq!(held(&order), ["0", "1", "2", "3", "4", "5"]);
+    }
+
+    #[test]
+    fn put_back_restores_cleared_upcoming_around_suggestions_in_order() {
+        let mut order: Order<()> = Order::new(Shuffle::Off);
+        order.start(
+            ["0", "1", "2", "3", "4"].into_iter().map(track).collect(),
+            0,
+            Some(()),
+        );
+        order.upcoming.insert(
+            2,
+            Entry::new(track("s1"), None, super::QueueKind::Suggested),
+        );
+        order
+            .upcoming
+            .push_back(Entry::new(track("s2"), None, super::QueueKind::Suggested));
+        let taken = order.clear_upcoming();
+        assert_eq!(
+            order
+                .upcoming()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["s1", "s2"]
+        );
+        order.put_back(taken);
+        assert_eq!(
+            order
+                .upcoming()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2", "s1", "3", "4", "s2"]
+        );
+    }
+
+    #[test]
+    fn move_upcoming_to_gap_many_preserves_order_and_kinds() {
+        let mut order: Order<()> = Order::new(Shuffle::Off);
+        order.start(
+            ["0", "1", "2", "3", "4", "5"]
+                .into_iter()
+                .map(track)
+                .collect(),
+            0,
+            Some(()),
+        );
+        order.insert([track("q1")], None, QueuePlacement::Next);
+        order
+            .upcoming
+            .push_back(Entry::new(track("s1"), None, super::QueueKind::Suggested));
+        // Upcoming is [q1, 1, 2, 3, 4, 5, s1]; move indices [2, 4, 6] ("2", "4", "s1") to gap 1
+        // (right after q1, joining the hand-queued run).
+        order.move_upcoming_to_gap_many(&[4, 2, 6, 2], 1);
+        assert_eq!(
+            order
+                .upcoming()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["q1", "2", "4", "s1", "1", "3", "5"]
+        );
+        assert_eq!(order.manual_end(), 4);
+    }
+
+    #[test]
+    fn leave_out_and_remove_tracks_handle_batches() {
+        let mut order: Order<()> = Order::new(Shuffle::Off);
+        order.start(
+            ["0", "1", "2", "3", "4"].into_iter().map(track).collect(),
+            0,
+            Some(()),
+        );
+        let uids: Vec<String> = order
+            .upcoming
+            .iter()
+            .filter(|e| e.track.name == "2" || e.track.name == "4")
+            .map(|e| e.uid.clone())
+            .collect();
+        order.leave_out(&uids);
+        assert_eq!(
+            order
+                .upcoming()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "3"]
+        );
+        let removed_current = order.remove_tracks(&[TrackId::from("0"), TrackId::from("3")]);
+        assert!(removed_current);
+        assert_eq!(
+            order
+                .upcoming()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["1"]
+        );
     }
 }

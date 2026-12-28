@@ -518,15 +518,20 @@ pub(crate) fn undecorated(text: &str) -> String {
         .collect()
 }
 
+/// The index of the last line starting at or before `at`, assuming `lines` are ordered by `start`.
 pub fn active(lines: &[LyricsLine], at: Duration) -> Option<usize> {
-    lines.iter().rposition(|line| line.start <= at)
+    lines
+        .partition_point(|line| line.start <= at)
+        .checked_sub(1)
 }
 
+/// The index of the last word starting at or before `at` that still covers `at`, assuming `words`
+/// are ordered by `start`.
 pub fn active_word(words: &[LyricsWord], at: Duration) -> Option<usize> {
     words
-        .iter()
-        .rposition(|word| word.start <= at)
-        .filter(|index| at < words[*index].end)
+        .partition_point(|word| word.start <= at)
+        .checked_sub(1)
+        .filter(|&index| at < words[index].end)
 }
 
 #[cfg(test)]
@@ -927,6 +932,54 @@ mod tests {
         assert_eq!(active_word(&words, Duration::from_millis(100)), Some(0));
         assert_eq!(active_word(&words, Duration::from_millis(500)), Some(1));
         assert_eq!(active_word(&words, Duration::from_millis(2000)), None);
+    }
+
+    #[test]
+    fn active_and_active_word_handle_boundaries_duplicates_and_gaps() {
+        assert_eq!(active(&[], Duration::ZERO), None);
+        assert_eq!(active_word(&[], Duration::ZERO), None);
+
+        let lines = vec![
+            line(2, 5, "first"),
+            line(5, 8, "dup-a"),
+            line(5, 9, "dup-b"),
+            line(10, 14, "last"),
+        ];
+        assert_eq!(active(&lines, Duration::from_secs(1)), None);
+        assert_eq!(active(&lines, Duration::from_secs(2)), Some(0));
+        assert_eq!(active(&lines, Duration::from_secs(5)), Some(2));
+        assert_eq!(active(&lines, Duration::from_secs(9)), Some(2));
+        assert_eq!(active(&lines, Duration::from_secs(99)), Some(3));
+
+        let words = vec![
+            LyricsWord {
+                start: Duration::from_millis(100),
+                end: Duration::from_millis(200),
+                text: "a".to_owned(),
+            },
+            LyricsWord {
+                start: Duration::from_millis(200),
+                end: Duration::from_millis(250),
+                text: "b1".to_owned(),
+            },
+            LyricsWord {
+                start: Duration::from_millis(200),
+                end: Duration::from_millis(300),
+                text: "b2".to_owned(),
+            },
+            LyricsWord {
+                start: Duration::from_millis(500),
+                end: Duration::from_millis(600),
+                text: "c".to_owned(),
+            },
+        ];
+        assert_eq!(active_word(&words, Duration::from_millis(50)), None);
+        assert_eq!(active_word(&words, Duration::from_millis(100)), Some(0));
+        assert_eq!(active_word(&words, Duration::from_millis(200)), Some(2));
+        assert_eq!(active_word(&words, Duration::from_millis(299)), Some(2));
+        assert_eq!(active_word(&words, Duration::from_millis(300)), None);
+        assert_eq!(active_word(&words, Duration::from_millis(400)), None);
+        assert_eq!(active_word(&words, Duration::from_millis(500)), Some(3));
     }
 
     /// Every line is measured before the first is drawn, and some take minutes.

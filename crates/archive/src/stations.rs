@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result};
 use music::RadioStation;
 use rusqlite::{Connection, params};
-use storage::Database;
+use storage::{Database, Pooled};
 
 /// Who keeps a station: Sonora itself, in its own database, or the server of the account in use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,9 +43,14 @@ pub fn open(database: &Database) -> Result<Connection> {
     database.open()
 }
 
+/// Borrows a pooled connection for radio station reads and writes.
+pub fn pooled(database: &Database) -> Result<Pooled> {
+    database.pooled()
+}
+
 /// The stations Sonora keeps, in the order they were added.
 pub fn read(database: &Database) -> Result<Vec<RadioStation>> {
-    let connection = open(database)?;
+    let connection = pooled(database)?;
     let mut statement = connection.prepare(
         "SELECT id, name, address, homepage, cover FROM radio_stations ORDER BY added_at, rowid",
     )?;
@@ -66,7 +71,7 @@ pub fn read(database: &Database) -> Result<Vec<RadioStation>> {
 
 /// Where the listener placed each station, by the key `RadioStations::order_key` gives it.
 pub fn order(database: &Database) -> Result<HashMap<String, i64>> {
-    let connection = open(database)?;
+    let connection = pooled(database)?;
     let mut statement = connection.prepare("SELECT station, position FROM radio_station_order")?;
     let order = statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -151,7 +156,7 @@ pub fn keep_cover(connection: &Connection, key: &str, cover: Option<&str>) -> Re
 
 /// The logos kept for the stations of the account `scope`, by station id.
 pub fn covers(database: &Database, scope: &str) -> Result<HashMap<String, String>> {
-    let connection = open(database)?;
+    let connection = pooled(database)?;
     let prefix = cover_key(scope, "");
     // every key of the scope sorts from `scope:` up to just before `scope;`
     let past = format!("{scope};");

@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result};
 use rusqlite::{Connection, params};
 use scrobble::relay::{Verdict, judge};
 use scrobble::{Account, Play, Rejected, Service};
-use storage::Database;
+use storage::{Database, Pooled};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
@@ -45,9 +45,9 @@ impl Backlog {
         Self { database }
     }
 
-    fn open(&self) -> Result<Connection> {
+    fn open(&self) -> Result<Pooled> {
         self.database
-            .open()
+            .pooled()
             .context("cannot open the scrobble backlog")
     }
 
@@ -112,7 +112,8 @@ impl Backlog {
 
     /// Deletes listens the service has taken or rejected for good.
     fn remove(&self, ids: &[i64]) -> Result<()> {
-        remove(&self.open()?, ids)
+        let connection = self.open()?;
+        remove(&connection, ids)
     }
 
     /// Deletes every listen waiting for a service.

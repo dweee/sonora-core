@@ -7,6 +7,7 @@ use anyhow::{Context as _, Result, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures::future::BoxFuture;
+use music::answer::Bounded as _;
 use music::connect::Pairing;
 use prost::Message as _;
 use serde::Deserialize;
@@ -98,7 +99,7 @@ pub(super) async fn offer(port: u16, username: &str, signer: Signer) -> Result<(
         .send()
         .await?
         .error_for_status()?
-        .json()
+        .json_within()
         .await
         .context("cannot read what the device asks for")?;
     ensure!(!info.auth_info.is_empty(), "the device asks for no code");
@@ -130,7 +131,7 @@ pub(super) async fn offer(port: u16, username: &str, signer: Signer) -> Result<(
         ])
         .send()
         .await?
-        .json()
+        .json_within()
         .await
         .context("cannot read the device's answer")?;
     ensure!(

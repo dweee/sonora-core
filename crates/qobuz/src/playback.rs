@@ -8,7 +8,7 @@
 //! kept or downloaded one plays again without asking Qobuz for the stream. What spools while a
 //! track plays is sealed on disk as well.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -83,6 +83,35 @@ struct Renewal {
     client: QobuzClient,
     id: String,
     grant: Grant,
+    /// The latest signed url handed out for this stream, updated on every renewal so a later
+    /// seek starts from it instead of hitting an already-expired url first.
+    current: Mutex<String>,
+}
+
+/// Aborts a spawned listing task if `load` fails or is cancelled before playback starts.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<Option<Value>>>);
+
+impl AbortOnDrop {
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<Option<Value>>> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Renewal {
+    fn current_url(&self) -> String {
+        self.current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 impl stream::Body for Long {
@@ -101,6 +130,7 @@ impl stream::Body for Long {
 impl ranged::Renew for Renewal {
     async fn url(&self) -> Result<(String, HeaderMap)> {
         let url = self.client.renew(&self.id, &self.grant).await?;
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = url.clone();
         Ok((url, HeaderMap::new()))
     }
 }
@@ -153,13 +183,13 @@ impl Qobuz {
         grant: &Grant,
         heard: Arc<OnceLock<Loudness>>,
     ) -> Result<(Stream<Long>, Option<Arc<ranged::File<Long>>>)> {
-        let url = grant.url.clone();
         let renewal = Arc::new(Renewal {
             client: self.client.clone(),
             id: id.to_owned(),
             grant: grant.clone(),
+            current: Mutex::new(grant.url.clone()),
         });
-        let address = Address::new("qobuz", self.media.clone(), url.clone());
+        let address = Address::new("qobuz", self.media.clone(), renewal.current_url());
         let body = Resuming::open(address.renewed(renewal.clone())).await?;
         let total = body.total();
         let body = match &self.shelf {
@@ -183,21 +213,11 @@ impl Qobuz {
         let stream = Stream::pulling(body, total, Long).primed().await?;
         let media = self.media.clone();
         let reach = ranged::Reach::new("qobuz", id, move |_| {
-            let address = Address::new("qobuz", media.clone(), url.clone());
+            let address = Address::new("qobuz", media.clone(), renewal.current_url());
             (address.renewed(renewal.clone()), Long)
         });
         let file = ranged::File::detect(&stream, reach);
         Ok((stream, file))
-    }
-
-    /// The track's own listing, or `None` when it fails or takes longer than `LISTING`.
-    async fn listing(&self, id: &str) -> Option<Value> {
-        tokio::time::timeout(LISTING, self.client.track_value(id))
-            .await
-            .context("the listing took too long")
-            .flatten()
-            .inspect_err(|error| log::debug!("qobuz: no loudness for {id}: {error:#}"))
-            .ok()
     }
 }
 
@@ -211,38 +231,44 @@ impl Fetch for Qobuz {
 
     /// Asks for the chosen quality, or the best below it the account and the track allow, and
     /// starts the download, which is waited for only as far as the preroll and no longer than
-    /// `PRIMING`. The track's loudness is read beside all of that, so it seldom adds to the wait
-    /// and never by more than `LISTING`. A track in the vault needs none of it.
+    /// `PRIMING`. The track's loudness is read concurrently in the background: when it arrives
+    /// before the stream primes it is used right away, and otherwise playback starts immediately
+    /// while the background task finishes populating `heard` before the track is sealed into the
+    /// vault. A track in the vault needs none of it.
     async fn load(&self, track: &TrackId, ask: Ask) -> Result<Loaded> {
         let id = track.require_provider()?;
         if let Some(loaded) = self.recall(id, ask.quality).await {
             return Ok(loaded);
         }
         let heard = Arc::new(OnceLock::new());
-        let start = async {
-            let grant = self.client.grant(id, ask.quality).await?;
-            let arriving = self.arrive(id, ask.quality, &grant, heard.clone());
-            let (stream, file) = tokio::time::timeout(PRIMING, arriving)
-                .await
-                .context("the qobuz track did not start arriving in time")??;
-            anyhow::Ok((grant, stream, file))
-        };
-        let listing = async {
-            let listing = self.listing(id).await;
-            if let Some(loudness) = listing.as_ref().and_then(wire::loudness) {
-                heard.set(loudness).ok();
+        let listing_client = self.client.clone();
+        let listing_id = id.to_owned();
+        let listing_heard = heard.clone();
+        let mut listing_task = AbortOnDrop(Some(tokio::spawn(async move {
+            let listed = listing(&listing_client, &listing_id).await;
+            if let Some(loudness) = listed.as_ref().and_then(wire::loudness) {
+                listing_heard.set(loudness).ok();
             }
-            Ok(listing)
+            listed
+        })));
+        let grant = self.client.grant(id, ask.quality).await?;
+        let arriving = self.arrive(id, ask.quality, &grant, heard.clone());
+        let (stream, file) = tokio::time::timeout(PRIMING, arriving)
+            .await
+            .context("the qobuz track did not start arriving in time")??;
+        let listed = match listing_task.take() {
+            Some(handle) if handle.is_finished() => handle.await.ok().flatten(),
+            // let the background task finish populating `heard` for the vault's facts
+            _ => None,
         };
-        let ((grant, stream, file), listing) = tokio::try_join!(start, listing)?;
         let encoding = encoding(&stream, grant.encoding);
         log::info!("qobuz: {id} arrives as {encoding:?}");
-        let listed = listing.as_ref();
         Ok(Loaded {
             stream,
             file,
             duration: grant.duration.or_else(|| {
                 listed
+                    .as_ref()
                     .and_then(|listing| listing["duration"].as_u64())
                     .map(Duration::from_secs)
             }),
@@ -343,6 +369,16 @@ impl Fetch for Qobuz {
     }
 }
 
+/// The track's own listing, or `None` when it fails or takes longer than `LISTING`.
+async fn listing(client: &QobuzClient, id: &str) -> Option<Value> {
+    tokio::time::timeout(LISTING, client.track_value(id))
+        .await
+        .context("the listing took too long")
+        .flatten()
+        .inspect_err(|error| log::debug!("qobuz: no loudness for {id}: {error:#}"))
+        .ok()
+}
+
 /// How the stream is encoded. A FLAC file's own header says so, and what Qobuz `announced` with the
 /// url stands in for a file that has none.
 fn encoding(stream: &Stream<Long>, announced: Option<Encoding>) -> Option<Encoding> {
@@ -366,4 +402,40 @@ fn file_decoder(id: &str, stream: &Stream<Long>) -> Option<rodio::Decoder<'stati
         .build()
         .inspect_err(|error| log::warn!("playback: cannot decode the qobuz track {id}: {error}"))
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use music::UserProfile;
+    use serde_json::json;
+    use sound::ranged::Renew as _;
+
+    use super::*;
+    use crate::api::tests::{Server, api};
+
+    #[tokio::test]
+    async fn renewal_updates_the_shared_url_for_subsequent_seeks() {
+        let server = Server::start(vec![
+            (
+                200,
+                json!({"url": "https://cdn.test/initial", "format_id": 6}),
+            ),
+            (
+                200,
+                json!({"url": "https://cdn.test/renewed", "format_id": 6}),
+            ),
+        ]);
+        let client = QobuzClient::new(api(&server), UserProfile::default());
+        let grant = client.grant("99", Quality::Lossless).await.unwrap();
+        let renewal = Renewal {
+            client,
+            id: "99".to_owned(),
+            current: Mutex::new(grant.url.clone()),
+            grant,
+        };
+        assert_eq!(renewal.current_url(), "https://cdn.test/initial");
+        let (fresh, _) = renewal.url().await.unwrap();
+        assert_eq!(fresh, "https://cdn.test/renewed");
+        assert_eq!(renewal.current_url(), "https://cdn.test/renewed");
+    }
 }

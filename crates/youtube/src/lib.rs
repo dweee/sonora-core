@@ -141,8 +141,22 @@ impl YouTubeProvider {
         }
     }
 
-    fn save(&self, saved: &Saved) -> Result<()> {
-        save(&self.credentials, saved)
+    async fn load_saved(&self) -> Option<Saved> {
+        let body = tokio::fs::read(&self.credentials).await.ok()?;
+        match serde_json::from_slice(&body) {
+            Ok(saved) => Some(saved),
+            Err(error) => {
+                log::warn!("youtube: cannot read the stored credentials: {error}");
+                None
+            }
+        }
+    }
+
+    async fn save_async(&self, saved: Saved) -> Result<()> {
+        let file = self.credentials.clone();
+        tokio::task::spawn_blocking(move || save(&file, &saved))
+            .await
+            .context("cannot store youtube credentials")?
     }
 
     fn saved(&self) -> Option<Saved> {
@@ -180,18 +194,19 @@ impl YouTubeProvider {
 
     /// A signed-in session over `api`. It starts the loop that keeps the cookies rotated, so it
     /// must be called on the tokio runtime.
-    fn authenticated_session(
+    async fn authenticated_session(
         &self,
         api: Arc<YtMusic>,
         profile: UserProfile,
         cookies: &str,
     ) -> ProviderSession {
-        let since = self.rotated_at().unwrap_or_else(SystemTime::now);
+        let since = self.rotated_at().await.unwrap_or_else(SystemTime::now);
         keep_fresh(Arc::downgrade(&api), since);
+        let remote_id = self.remote_id().await;
         let client = YouTubeClient::new(api.clone())
             .owned_by(&profile)
             .with_remote(cast::start(
-                self.remote_id(),
+                remote_id,
                 Some(lounge::Account {
                     cookies: self.cookies.clone(),
                     signed_in: cookies.to_owned(),
@@ -216,10 +231,10 @@ impl YouTubeProvider {
         }
     }
 
-    fn guest_session(&self, api: Arc<YtMusic>) -> ProviderSession {
-        let client = Arc::new(
-            YouTubeClient::new(api.clone()).with_remote(cast::start(self.remote_id(), None)),
-        );
+    async fn guest_session(&self, api: Arc<YtMusic>) -> ProviderSession {
+        let remote_id = self.remote_id().await;
+        let client =
+            Arc::new(YouTubeClient::new(api.clone()).with_remote(cast::start(remote_id, None)));
         ProviderSession {
             profile: UserProfile {
                 id: GUEST_ID.to_string(),
@@ -250,10 +265,14 @@ impl YouTubeProvider {
         };
 
         let page_id = account.identity.page_id.clone();
-        credentials::remove(&self.cookies);
+        let cookies_path = self.cookies.clone();
+        tokio::task::spawn_blocking(move || credentials::remove(&cookies_path))
+            .await
+            .ok();
         let api = self.cookie_client(&cookies, account.index, page_id.as_deref());
         let channels = found.iter().map(accounts::Account::channel).collect();
-        self.store_cookies(&cookies, account.index, page_id.clone(), channels)?;
+        self.store_cookies(&cookies, account.index, page_id.clone(), channels)
+            .await?;
         // the switcher the account was picked from leaves out its channel
         let profile = match api.profile().await {
             Ok(profile) => profile,
@@ -266,22 +285,25 @@ impl YouTubeProvider {
             "youtube: cookie sign-in succeeded for authuser {} page {page_id:?}",
             account.index
         );
-        Ok(self.authenticated_session(api, wire::profile(profile), &cookies))
+        Ok(self
+            .authenticated_session(api, wire::profile(profile), &cookies)
+            .await)
     }
 
-    fn store_cookies(
+    async fn store_cookies(
         &self,
         cookies: &str,
         authuser: usize,
         page_id: Option<String>,
         channels: Vec<accounts::Channel>,
     ) -> Result<()> {
-        self.save(&Saved::Cookies {
+        self.save_async(Saved::Cookies {
             cookies: cookies.to_owned(),
             authuser,
             page_id,
             channels,
         })
+        .await
         .context("cannot store youtube cookies")
     }
 
@@ -299,6 +321,7 @@ impl YouTubeProvider {
         let api = self.cookie_client(cookies, authuser, page_id);
         let fresh = self
             .rotated_at()
+            .await
             .is_some_and(|at| at.elapsed().is_ok_and(|elapsed| elapsed < ROTATION));
         if !fresh && let Err(error) = api.rotate_cookies().await {
             log::warn!("youtube: cannot rotate the stored cookies: {error:#}");
@@ -323,22 +346,22 @@ impl YouTubeProvider {
                 let refreshed = accounts::refresh(channels.clone(), authuser, listed);
                 // a sign-out or another channel picked while this restore ran stays as it is
                 let unchanged = matches!(
-                    self.saved(),
+                    self.load_saved().await,
                     Some(Saved::Cookies { authuser: kept, page_id: ref page, .. })
                         if kept == authuser && page.as_deref() == page_id
                 );
                 if refreshed != channels
                     && unchanged
-                    && let Err(error) =
-                        self.store_cookies(cookies, authuser, page_id.map(str::to_owned), refreshed)
+                    && let Err(error) = self
+                        .store_cookies(cookies, authuser, page_id.map(str::to_owned), refreshed)
+                        .await
                 {
                     log::warn!("youtube: cannot keep the listed channels: {error:#}");
                 }
-                Ok(Some(self.authenticated_session(
-                    api,
-                    wire::profile(profile),
-                    cookies,
-                )))
+                Ok(Some(
+                    self.authenticated_session(api, wire::profile(profile), cookies)
+                        .await,
+                ))
             }
             Err(error) if music::trouble::offline(&format!("{error:#}")) => Err(error),
             Err(error) if error.is::<ytmusic::NetworkBlocked>() => {
@@ -354,18 +377,21 @@ impl YouTubeProvider {
     /// The id this install's remote binds with, made and stored the first time. A screen keeps
     /// a remote listed for a while after it leaves, and a speaker that lists a guest beside the
     /// signed-in user plays nothing, so every launch has to come back as the same remote.
-    fn remote_id(&self) -> String {
-        if let Ok(id) = std::fs::read_to_string(&self.remote)
+    async fn remote_id(&self) -> String {
+        if let Ok(id) = tokio::fs::read_to_string(&self.remote).await
             && !id.trim().is_empty()
         {
             return id.trim().to_owned();
         }
         let id = format!("{:032x}", fastrand::u128(..));
-        let stored = self
-            .remote
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&self.remote, &id));
+        let stored = match self.remote.parent() {
+            Some(parent) => tokio::fs::create_dir_all(parent).await,
+            None => Ok(()),
+        };
+        let stored = match stored {
+            Ok(()) => tokio::fs::write(&self.remote, &id).await,
+            Err(error) => Err(error),
+        };
         if let Err(error) = stored {
             log::warn!("youtube: cannot keep the cast remote id: {error}");
         }
@@ -374,8 +400,9 @@ impl YouTubeProvider {
 
     /// When the cookie store was last written, which is when Google last rotated the session.
     /// Nothing when there is no store yet, as after a fresh sign-in or on an older install.
-    fn rotated_at(&self) -> Option<SystemTime> {
-        std::fs::metadata(&self.cookies)
+    async fn rotated_at(&self) -> Option<SystemTime> {
+        tokio::fs::metadata(&self.cookies)
+            .await
             .and_then(|meta| meta.modified())
             .ok()
     }
@@ -383,9 +410,12 @@ impl YouTubeProvider {
     /// Records that the user chose to listen as a guest, so the next launch restores that
     /// instead of asking again. The rotating cookie store goes with it, since a guest client
     /// never reads one.
-    fn store_guest(&self) {
-        credentials::remove(&self.cookies);
-        if let Err(error) = self.save(&Saved::Guest) {
+    async fn store_guest(&self) {
+        let cookies_path = self.cookies.clone();
+        tokio::task::spawn_blocking(move || credentials::remove(&cookies_path))
+            .await
+            .ok();
+        if let Err(error) = self.save_async(Saved::Guest).await {
             log::warn!("youtube: cannot remember the guest session: {error:#}");
         }
     }
@@ -534,7 +564,16 @@ impl MusicProvider for YouTubeProvider {
             .find(|channel| channel.id() == id)
             .context("that channel is no longer listed")?;
         let (authuser, page_id) = (channel.authuser, channel.page_id.clone());
-        self.store_cookies(&cookies, authuser, page_id, channels)
+        save(
+            &self.credentials,
+            &Saved::Cookies {
+                cookies,
+                authuser,
+                page_id,
+                channels,
+            },
+        )
+        .context("cannot store youtube cookies")
     }
 
     fn offline_playback(&self) -> Option<Arc<dyn PlaybackFactory>> {
@@ -551,7 +590,7 @@ impl MusicProvider for YouTubeProvider {
     }
 
     async fn restore(&self) -> Result<Option<ProviderSession>> {
-        match self.saved() {
+        match self.load_saved().await {
             Some(Saved::Cookies {
                 cookies,
                 authuser,
@@ -563,7 +602,7 @@ impl MusicProvider for YouTubeProvider {
             }
             Some(Saved::Guest) => {
                 log::debug!("youtube: restoring guest session");
-                Ok(Some(self.guest_session(self.guest_client())))
+                Ok(Some(self.guest_session(self.guest_client()).await))
             }
             None => Ok(None),
         }
@@ -577,8 +616,8 @@ impl MusicProvider for YouTubeProvider {
     ) -> Result<ProviderSession> {
         match method {
             SignIn::Anonymous | SignIn::Default => {
-                self.store_guest();
-                Ok(self.guest_session(self.guest_client()))
+                self.store_guest().await;
+                Ok(self.guest_session(self.guest_client()).await)
             }
             SignIn::Secret => {
                 prompt(SignInPrompt::Secret);

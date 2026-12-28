@@ -11,6 +11,8 @@ use music::{Isrc, LyricsHit, LyricsProvider, LyricsQuery};
 const SOURCE: &str = lyrics::LRC_RED;
 const SEARCH: &str = "https://lrc.red/api/v1";
 const TRUST: u32 = 180;
+/// How long one lookup may take, body included, since the shared client sets no timeout.
+const TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The lrc.red catalogue of Apple Music lyrics. Its terms ask every client to name itself with a
 /// link and a contact email in the User-Agent.
@@ -88,6 +90,7 @@ impl LrcRed {
             .get(SEARCH)
             .query(params)
             .header("User-Agent", agent::reachable())
+            .timeout(TIMEOUT)
             .send()
             .await
             .context("cannot reach the apple lyrics catalogue")?;
@@ -113,6 +116,7 @@ impl LrcRed {
             .http
             .get(url)
             .header("User-Agent", agent::reachable())
+            .timeout(TIMEOUT)
             .send()
             .await
             .context("cannot reach the apple lyrics sheet")?;

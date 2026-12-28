@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use music::answer::Bounded as _;
 use music::credentials;
 use serde::{Deserialize, Serialize};
 
@@ -140,7 +141,7 @@ pub async fn bearer(http: &reqwest::Client) -> Result<String> {
     if let Some(token) = held() {
         return Ok(token);
     }
-    if let Some(token) = kept() {
+    if let Some(token) = tokio::task::spawn_blocking(kept).await.ok().flatten() {
         log::debug!("apple: using the bearer token the last launch kept");
         *BEARER
             .lock()
@@ -149,7 +150,10 @@ pub async fn bearer(http: &reqwest::Client) -> Result<String> {
     }
     let token = read_bearer(http).await?;
     log::debug!("apple: read a bearer token of {} characters", token.len());
-    keep(&token);
+    let to_keep = token.clone();
+    tokio::task::spawn_blocking(move || keep(&to_keep))
+        .await
+        .ok();
     *BEARER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token.clone());
@@ -211,7 +215,7 @@ async fn read_bearer(http: &reqwest::Client) -> Result<String> {
         .context("cannot reach music.apple.com")?
         .error_for_status()
         .context("music.apple.com refused the request")?
-        .text()
+        .text_within()
         .await
         .context("cannot read music.apple.com")?;
 
@@ -228,7 +232,7 @@ async fn read_bearer(http: &reqwest::Client) -> Result<String> {
         .context("cannot fetch the apple music script bundle")?
         .error_for_status()
         .context("apple refused the script bundle")?
-        .text()
+        .text_within()
         .await
         .context("cannot read the apple music script bundle")?;
     jwt(&script)

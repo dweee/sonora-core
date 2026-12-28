@@ -19,7 +19,6 @@
 //! here, since whoever can change this process's own unlinked file while it runs can change the
 //! process.
 
-use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::{Ordering, compiler_fence};
@@ -28,7 +27,7 @@ use aes::Aes128;
 use aes::cipher::{InnerIvInit as _, KeyInit as _, StreamCipher as _, StreamCipherSeek as _};
 use ring::rand::{SecureRandom as _, SystemRandom};
 
-use super::{read_exact_at, write_all_at};
+use super::DiskFile;
 
 /// The most a write seals at once, which is what the buffer it seals into grows to.
 const SCRATCH: usize = 64 * 1024;
@@ -36,11 +35,14 @@ const SCRATCH: usize = 64 * 1024;
 /// AES-128 in counter mode, the whole 16-byte block counting.
 type Keystream = ctr::Ctr128BE<Aes128>;
 
+/// One contiguous file range sealed under a single rewrite counter.
+type RewriteSpan = (Range<usize>, u64);
+
 /// An unlinked file whose bytes are sealed under a key of its own. Places are where bytes sit in
 /// the file, which for a ring is not where they are in the track.
 pub(super) struct Sealed {
     /// Open to the spool's tests, which look at what the disk holds.
-    pub(super) file: File,
+    pub(super) file: DiskFile,
     /// The key, expanded. Nothing else holds it, and it is wiped when it drops.
     cipher: Aes128,
     /// Rewrite counts of the bytes guaranteed to be on disk; `read` decodes under these.
@@ -57,9 +59,37 @@ pub(super) struct Sealed {
     scratch: Vec<u8>,
 }
 
+/// A reserved write to a sealed file whose encryption and disk I/O run without holding the spool
+/// lock, followed by [`Sealed::commit_write`] or [`Sealed::fail_write`] back under lock.
+pub(super) struct SealedWrite {
+    file: DiskFile,
+    cipher: Aes128,
+    runs: Vec<SealedRun>,
+}
+
+struct SealedRun {
+    input_offset: usize,
+    place: usize,
+    len: usize,
+    spans: Vec<RewriteSpan>,
+}
+
+/// A snapshot of committed keystream state sufficient to read and decrypt untouched spans off
+/// disk without holding the spool lock during memory fallback.
+pub(super) struct SealedRead {
+    file: DiskFile,
+    cipher: Aes128,
+    spans: Vec<SealedSpan>,
+}
+
+struct SealedSpan {
+    range: Range<usize>,
+    rewrites: Vec<RewriteSpan>,
+}
+
 impl Sealed {
     /// Seals `file` under a key drawn from the system's random source.
-    pub(super) fn new(file: File) -> io::Result<Self> {
+    pub(super) fn new(file: DiskFile) -> io::Result<Self> {
         let mut key = aes::cipher::Key::<Aes128>::default();
         SystemRandom::new()
             .fill(key.as_mut_slice())
@@ -78,7 +108,7 @@ impl Sealed {
     }
 
     #[cfg(test)]
-    fn with_key(file: File, key: [u8; 16]) -> Self {
+    fn with_key(file: DiskFile, key: [u8; 16]) -> Self {
         let cipher = Aes128::new(&key.into());
         Self {
             file,
@@ -99,7 +129,7 @@ impl Sealed {
                 "a previous write left part of the sealed spool unreadable",
             ));
         }
-        read_exact_at(&self.file, out, place as u64)?;
+        self.file.read_exact_at(out, place as u64)?;
         apply(&self.cipher, &self.committed, place, out);
         Ok(())
     }
@@ -116,7 +146,7 @@ impl Sealed {
             self.scratch.clear();
             self.scratch.extend_from_slice(piece);
             apply(&self.cipher, &self.reserved, at, &mut self.scratch);
-            if let Err(error) = write_all_at(&self.file, &self.scratch, at as u64) {
+            if let Err(error) = self.file.write_all_at(&self.scratch, at as u64) {
                 self.mark_damaged(at..end);
                 return Err(error);
             }
@@ -126,6 +156,74 @@ impl Sealed {
             self.clear_damaged(at..end);
         }
         Ok(())
+    }
+
+    /// Reserves keystream counters for `runs` so encryption and disk writes can run without
+    /// holding the spool lock.
+    pub(super) fn reserve_write(&mut self, runs: [(usize, usize); 2]) -> SealedWrite {
+        let mut planned = Vec::with_capacity(2);
+        let mut input_offset = 0;
+        for (place, len) in runs {
+            if len == 0 {
+                continue;
+            }
+            let end = place + len;
+            self.reserved.bump(place..end.min(self.touched));
+            self.touched = self.touched.max(end);
+            let spans = self.reserved.spans(place..end).collect();
+            planned.push(SealedRun {
+                input_offset,
+                place,
+                len,
+                spans,
+            });
+            input_offset += len;
+        }
+        SealedWrite {
+            file: self.file.clone(),
+            cipher: self.cipher.clone(),
+            runs: planned,
+        }
+    }
+
+    /// Commits a [`SealedWrite`] whose ciphertext has landed on disk.
+    pub(super) fn commit_write(&mut self, write: &SealedWrite) {
+        for run in &write.runs {
+            for (span, count) in &run.spans {
+                self.committed.set(span.clone(), *count);
+            }
+            self.clear_damaged(run.place..run.place + run.len);
+        }
+    }
+
+    /// Marks the ranges of a failed [`SealedWrite`] as damaged so readers cannot observe
+    /// partially overwritten ciphertext.
+    pub(super) fn fail_write(&mut self, write: &SealedWrite) {
+        for run in &write.runs {
+            self.mark_damaged(run.place..run.place + run.len);
+        }
+    }
+
+    /// Snapshots the committed keystreams of `ranges` so memory fallback can read and decrypt
+    /// them off the spool lock. Fails immediately if any span is already marked damaged.
+    pub(super) fn prepare_read(&self, ranges: &[Range<usize>]) -> io::Result<SealedRead> {
+        let mut spans = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            if self.is_damaged(range) {
+                return Err(io::Error::other(
+                    "a previous write left part of the sealed spool unreadable",
+                ));
+            }
+            spans.push(SealedSpan {
+                range: range.clone(),
+                rewrites: self.committed.spans(range.clone()).collect(),
+            });
+        }
+        Ok(SealedRead {
+            file: self.file.clone(),
+            cipher: self.cipher.clone(),
+            spans,
+        })
     }
 
     fn is_damaged(&self, range: &Range<usize>) -> bool {
@@ -160,6 +258,35 @@ impl Sealed {
             }
         }
         self.damaged = remaining;
+    }
+}
+
+impl SealedWrite {
+    /// Encrypts `plaintext` in chunks and writes each reserved run to disk.
+    pub(super) fn execute(&self, plaintext: &[u8], scratch: &mut Vec<u8>) -> io::Result<()> {
+        for run in &self.runs {
+            let input = &plaintext[run.input_offset..run.input_offset + run.len];
+            for (index, piece) in input.chunks(SCRATCH).enumerate() {
+                let at = run.place + index * SCRATCH;
+                scratch.clear();
+                scratch.extend_from_slice(piece);
+                apply_spans(&self.cipher, &run.spans, at, scratch);
+                self.file.write_all_at(scratch, at as u64)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SealedRead {
+    /// Reads and decrypts every snapshotted span into `held`.
+    pub(super) fn read_into(self, held: &mut [u8]) -> io::Result<()> {
+        for SealedSpan { range, rewrites } in self.spans {
+            let target = &mut held[range.start..range.end];
+            self.file.read_exact_at(target, range.start as u64)?;
+            apply_spans(&self.cipher, &rewrites, range.start, target);
+        }
+        Ok(())
     }
 }
 
@@ -256,13 +383,35 @@ impl Rewrites {
 /// into the count, and no two versions of a byte take their keystream from the same block.
 fn apply(cipher: &Aes128, rewrites: &Rewrites, place: usize, buf: &mut [u8]) {
     for (span, count) in rewrites.spans(place..place + buf.len()) {
-        let mut iv = [0u8; 16];
-        iv[..8].copy_from_slice(&count.to_be_bytes());
-        let mut keystream =
-            Keystream::from_core(ctr::CtrCore::inner_iv_init(cipher.clone(), &iv.into()));
-        keystream.seek(span.start as u64);
-        keystream.apply_keystream(&mut buf[span.start - place..span.end - place]);
+        xor_span(
+            cipher,
+            count,
+            span.start,
+            &mut buf[span.start - place..span.end - place],
+        );
     }
+}
+
+/// XORs `buf`, which sits at `place` in the file, with the keystreams of `spans` that overlap it.
+fn apply_spans(cipher: &Aes128, spans: &[(Range<usize>, u64)], place: usize, buf: &mut [u8]) {
+    let end = place + buf.len();
+    for (span, count) in spans {
+        let start = span.start.max(place);
+        let stop = span.end.min(end);
+        if start >= stop {
+            continue;
+        }
+        xor_span(cipher, *count, start, &mut buf[start - place..stop - place]);
+    }
+}
+
+fn xor_span(cipher: &Aes128, count: u64, start: usize, buf: &mut [u8]) {
+    let mut iv = [0u8; 16];
+    iv[..8].copy_from_slice(&count.to_be_bytes());
+    let mut keystream =
+        Keystream::from_core(ctr::CtrCore::inner_iv_init(cipher.clone(), &iv.into()));
+    keystream.seek(start as u64);
+    keystream.apply_keystream(buf);
 }
 
 /// Overwrites `bytes` with zeros in a way the optimiser cannot drop for never being read again.
@@ -276,16 +425,18 @@ fn wipe(bytes: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
     use super::*;
 
     fn sealed() -> Sealed {
-        Sealed::new(tempfile::tempfile().unwrap()).unwrap()
+        Sealed::new(DiskFile::new(tempfile::tempfile().unwrap())).unwrap()
     }
 
     /// What the file itself holds at `place`, as anyone reading the disk would find it.
     fn raw(sealed: &Sealed, place: usize, len: usize) -> Vec<u8> {
         let mut out = vec![0; len];
-        read_exact_at(&sealed.file, &mut out, place as u64).unwrap();
+        sealed.file.read_exact_at(&mut out, place as u64).unwrap();
         out
     }
 
@@ -377,7 +528,7 @@ mod tests {
             0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed,
             0xfe, 0x0f,
         ];
-        let mut sealed = Sealed::with_key(tempfile::tempfile().unwrap(), KEY);
+        let mut sealed = Sealed::with_key(DiskFile::new(tempfile::tempfile().unwrap()), KEY);
         let (first, second) = (music(1000, 3), music(1000, 200));
         sealed.write(0, &music(5000, 9)).unwrap();
 
@@ -407,10 +558,10 @@ mod tests {
         let initial = music(4096, 7);
         let replacement = music(1024, 99);
 
-        let mut sealed = Sealed::with_key(named.reopen().unwrap(), KEY);
+        let mut sealed = Sealed::with_key(DiskFile::new(named.reopen().unwrap()), KEY);
         sealed.write(0, &initial).unwrap();
 
-        sealed.file = File::open(named.path()).unwrap();
+        sealed.file = DiskFile::new(File::open(named.path()).unwrap());
         assert!(sealed.write(1024, &replacement).is_err());
 
         let mut out = vec![0; 1024];
@@ -428,7 +579,7 @@ mod tests {
             "untouched suffix still reads cleanly"
         );
 
-        sealed.file = named.reopen().unwrap();
+        sealed.file = DiskFile::new(named.reopen().unwrap());
         sealed.write(1024, &replacement).unwrap();
         assert_eq!(
             raw(&sealed, 1024, 1024),

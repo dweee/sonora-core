@@ -239,7 +239,7 @@ fn get(mode: Download) -> impl Future<Output = Result<Option<Build>>> {
                 .inspect_err(|error| log::warn!("soloist: cannot read the archive tag: {error:#}"))
                 .ok()
                 .flatten();
-            let known = installed_tag();
+            let known = installed_tag().await;
             if published.is_some() && published == known {
                 log::info!("soloist: the installed build is the one spotify publishes");
                 return Ok(None);
@@ -393,8 +393,8 @@ fn tag_path() -> PathBuf {
     store().join("etag")
 }
 
-fn installed_tag() -> Option<String> {
-    std::fs::read_to_string(tag_path()).ok()
+async fn installed_tag() -> Option<String> {
+    tokio::fs::read_to_string(tag_path()).await.ok()
 }
 
 /// Records the archive tag of the installed build, or forgets it when the server sent none.

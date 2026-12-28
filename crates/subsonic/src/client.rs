@@ -40,6 +40,10 @@ use crate::auth::Signature;
 use crate::wire;
 
 const PORTRAIT_LIMIT: usize = 24;
+/// How long opening a connection may take before giving up.
+const CONNECT: Duration = Duration::from_secs(10);
+/// How long a response may go without a byte before the server counts as gone.
+const STALL: Duration = Duration::from_secs(30);
 const RADIO_COUNT: i32 = 25;
 /// How many similar artists lend their albums to a thin rail, and how many albums each
 /// lends.
@@ -2795,6 +2799,8 @@ fn release(version: &str) -> Option<(u32, u32)> {
 /// wherever the server redirects.
 fn unreferred() -> reqwest::Client {
     reqwest::Client::builder()
+        .connect_timeout(CONNECT)
+        .read_timeout(STALL)
         .referer(false)
         .build()
         .unwrap_or_default()
@@ -2803,6 +2809,8 @@ fn unreferred() -> reqwest::Client {
 /// A client that stays on the server it asks.
 fn at_home() -> reqwest::Client {
     reqwest::Client::builder()
+        .connect_timeout(CONNECT)
+        .read_timeout(STALL)
         .referer(false)
         .redirect(music::link::same_host())
         .build()
