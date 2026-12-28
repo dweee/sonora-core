@@ -9,7 +9,7 @@ use logic::history::LOCAL_LIMIT;
 use music::{ArtistRef, ItemId, Plays, Track, TrackId};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params, params_from_iter};
-use storage::Database;
+use storage::{Database, Pooled};
 
 /// Every column of `plays`, in the order a [`Row`] holds them.
 const COLUMNS: &str = "scope, provider, track_id, played_at, name, playable, artists, \
@@ -34,16 +34,17 @@ impl Store {
         Self { database }
     }
 
-    fn open(&self) -> Result<Connection> {
+    fn open(&self) -> Result<Pooled> {
         self.database
-            .open()
+            .pooled()
             .context("cannot open listening history")
     }
 
     /// Writes down a play made here, `played_at` in milliseconds, and trims the log.
     pub fn save(&self, scope: &str, provider: &str, track: &Track, played_at: i64) -> Result<()> {
-        insert(&self.open()?, scope, provider, track, played_at)?;
-        self.prune(scope)
+        let connection = self.open()?;
+        insert(&connection, scope, provider, track, played_at)?;
+        prune(&connection, scope)
     }
 
     /// Writes the plays a provider reported with their times into the log, so they outlive the
@@ -83,41 +84,9 @@ impl Store {
         }
         transaction.commit().context("cannot keep plays")?;
         if !kept.is_empty() {
-            self.prune(scope)?;
+            prune(&connection, scope)?;
         }
         Ok(kept)
-    }
-
-    /// Trims the account's log, and its removed plays, to the newest [`LOCAL_LIMIT`].
-    fn prune(&self, scope: &str) -> Result<()> {
-        let connection = self.open()?;
-        connection
-            .execute(
-                "DELETE FROM plays
-                 WHERE scope = ?1
-                   AND rowid NOT IN (
-                       SELECT rowid FROM plays
-                       WHERE scope = ?1
-                       ORDER BY played_at DESC
-                       LIMIT ?2
-                   )",
-                params![scope, LOCAL_LIMIT as i64],
-            )
-            .context("cannot trim listening history")?;
-        connection
-            .execute(
-                "DELETE FROM forgotten_plays
-                 WHERE scope = ?1
-                   AND rowid NOT IN (
-                       SELECT rowid FROM forgotten_plays
-                       WHERE scope = ?1
-                       ORDER BY played_at DESC
-                       LIMIT ?2
-                   )",
-                params![scope, LOCAL_LIMIT as i64],
-            )
-            .context("cannot trim removed plays")?;
-        Ok(())
     }
 
     /// Runs one edit and says how it went.
@@ -395,6 +364,37 @@ fn known(
         )
         .and_then(|mut statement| statement.query_row(near, |row| row.get(0)))
         .context("cannot look for a play in the history")
+}
+
+/// Trims the account's log, and its removed plays, to the newest [`LOCAL_LIMIT`].
+fn prune(connection: &Connection, scope: &str) -> Result<()> {
+    connection
+        .prepare_cached(
+            "DELETE FROM plays
+             WHERE scope = ?1
+               AND rowid NOT IN (
+                   SELECT rowid FROM plays
+                   WHERE scope = ?1
+                   ORDER BY played_at DESC
+                   LIMIT ?2
+               )",
+        )
+        .and_then(|mut statement| statement.execute(params![scope, LOCAL_LIMIT as i64]))
+        .context("cannot trim listening history")?;
+    connection
+        .prepare_cached(
+            "DELETE FROM forgotten_plays
+             WHERE scope = ?1
+               AND rowid NOT IN (
+                   SELECT rowid FROM forgotten_plays
+                   WHERE scope = ?1
+                   ORDER BY played_at DESC
+                   LIMIT ?2
+               )",
+        )
+        .and_then(|mut statement| statement.execute(params![scope, LOCAL_LIMIT as i64]))
+        .context("cannot trim removed plays")?;
+    Ok(())
 }
 
 /// Now, in milliseconds since the epoch, the way the log dates plays.

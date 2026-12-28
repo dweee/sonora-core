@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 /// signing out of a provider drops its pages along with its library snapshots.
 const PART: &str = "playlist-pages";
 
+/// How many playlist pages one provider keeps in `cache.sqlite` before the oldest are evicted.
+const MAX_PAGES: usize = 512;
+
 /// Whole playlist pages of one provider as their last full read left them, filed in
 /// `cache.sqlite` under its slug and the playlist id. Every method blocks on sqlite and json, so
 /// a caller runs it off the main thread.
@@ -103,7 +106,11 @@ impl PlaylistPages {
         };
         let written = serde_json::to_string(&kept)
             .map_err(anyhow::Error::from)
-            .and_then(|value| self.cache.write_newer(&self.key(&playlist.id), &value, at));
+            .and_then(|value| {
+                self.cache
+                    .write_newer(&self.key(&playlist.id), &value, at)?;
+                self.cache.trim(&self.prefix(), MAX_PAGES)
+            });
         if let Err(error) = written {
             log::warn!("catalog: cannot keep a playlist: {error:#}");
         }
@@ -118,10 +125,13 @@ impl PlaylistPages {
 
     /// Drops every kept page of the provider.
     pub fn clear(&self) {
-        let pages = format!("{}/{PART}/", self.provider);
-        if let Err(error) = self.cache.forget(&pages) {
+        if let Err(error) = self.cache.forget(&self.prefix()) {
             log::warn!("catalog: cannot drop the kept playlists: {error:#}");
         }
+    }
+
+    fn prefix(&self) -> String {
+        format!("{}/{PART}/", self.provider)
     }
 
     fn key(&self, id: &ItemId) -> String {

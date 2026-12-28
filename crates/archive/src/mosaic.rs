@@ -3,7 +3,6 @@
 //! gets one the same way, out of as many covers as differ.
 
 use std::collections::HashSet;
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -34,6 +33,9 @@ const ALIKE: u32 = 6;
 /// same tick as the listing leaves the folder's time as it was, and the coarsest filesystems keep
 /// that time to two seconds.
 const SETTLING: Duration = Duration::from_secs(2);
+
+/// How many mosaic PNGs stay in the cache folder before the oldest files are evicted.
+const MAX_MOSAICS: usize = 256;
 
 /// Limits concurrent full-size decodes to one. Cover downloads wait outside this limit.
 static BUILDS: Semaphore = Semaphore::const_new(1);
@@ -207,10 +209,11 @@ pub async fn collage<F>(
 where
     F: Future<Output = Result<Vec<u8>>>,
 {
-    let mut hasher = DefaultHasher::new();
-    covers.hash(&mut hasher);
-    let path = path(key, hasher.finish() as u32);
-    if path.is_file() {
+    let path = path(key, collage_stamp(&covers));
+    if tokio::fs::metadata(&path)
+        .await
+        .is_ok_and(|info| info.is_file())
+    {
         return Ok(located(&path));
     }
 
@@ -264,7 +267,7 @@ fn keep(canvas: &RgbaImage, path: &Path) -> Result<String> {
         .save_with_format(&partial, ImageFormat::Png)
         .context("cannot write the mosaic")?;
     fs::rename(&partial, path).context("cannot write the mosaic")?;
-    forget_older(path);
+    forget_older_and_prune(path, MAX_MOSAICS);
     // A write in the same timestamp tick as the last listing leaves the folder time unchanged.
     *ON_DISK.lock().unwrap_or_else(PoisonError::into_inner) = None;
 
@@ -351,9 +354,27 @@ fn compose(tiles: &[RgbaImage]) -> RgbaImage {
     canvas
 }
 
-/// Removes the mosaics older stamps left for the playlist whose current mosaic is `kept`. A
-/// sanitised id holds no `-`, so the text before the last one names the playlist.
-fn forget_older(kept: &Path) {
+/// Stable FNV-1a stamp over a list of cover addresses, folded to 32 bits so cached collages stay
+/// reusable across Rust versions.
+fn collage_stamp(covers: &[String]) -> u32 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    for cover in covers {
+        for byte in cover.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    (hash as u32) ^ ((hash >> 32) as u32)
+}
+
+/// Removes the mosaics older stamps left for the playlist whose current mosaic is `kept`, and
+/// evicts the oldest remaining PNGs whenever the cache folder holds more than `cap`. A sanitised
+/// id holds no `-`, so the text before the last one names the playlist.
+fn forget_older_and_prune(kept: &Path, cap: usize) {
     let playlist = |path: &Path| {
         let name = path.file_name()?.to_str()?;
         Some(name.rsplit_once('-')?.0.to_owned())
@@ -364,10 +385,33 @@ fn forget_older(kept: &Path) {
     let Ok(entries) = fs::read_dir(folder) else {
         return;
     };
-    for path in entries.flatten().map(|entry| entry.path()) {
-        if path != kept && playlist(&path).as_deref() == Some(id.as_str()) {
-            let _ = fs::remove_file(&path);
+    let mut others: Vec<(PathBuf, SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == kept {
+            continue;
         }
+        if playlist(&path).as_deref() == Some(id.as_str()) {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        if path.extension().and_then(|ext| ext.to_str()) != Some("png") {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        others.push((path, modified));
+    }
+    let total = others.len() + 1;
+    if total <= cap {
+        return;
+    }
+    let excess = total - cap;
+    others.select_nth_unstable_by_key(excess - 1, |(_, modified)| *modified);
+    for (path, _) in &others[..excess] {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -487,5 +531,41 @@ mod tests {
 
         assert!(cover(120).alike(&cover(123)));
         assert!(!cover(120).alike(&cover(200)));
+    }
+
+    #[test]
+    fn collage_stamp_is_stable_and_distinguishes_boundaries() {
+        let a = ["ab".to_owned(), "c".to_owned()];
+        let b = ["a".to_owned(), "bc".to_owned()];
+        assert_eq!(collage_stamp(&a), collage_stamp(&a));
+        assert_ne!(collage_stamp(&a), collage_stamp(&b));
+    }
+
+    #[test]
+    fn prune_removes_superseded_stamps_and_oldest_files_over_cap() {
+        let folder = tempfile::tempdir().unwrap();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let write_at = |file_name: &str, secs: u64| {
+            let file = folder.path().join(file_name);
+            fs::write(&file, b"png").unwrap();
+            let handle = fs::File::options().write(true).open(&file).unwrap();
+            handle
+                .set_modified(base + Duration::from_secs(secs))
+                .unwrap();
+            file
+        };
+        let old_same = write_at(&name("pl", 1), 10);
+        let oldest = write_at(&name("other1", 1), 20);
+        let middle = write_at(&name("other2", 1), 30);
+        let newest = write_at(&name("other3", 1), 40);
+        let kept = write_at(&name("pl", 2), 50);
+
+        forget_older_and_prune(&kept, 2);
+
+        assert!(!old_same.exists(), "superseded stamp removed");
+        assert!(!oldest.exists(), "oldest pruned");
+        assert!(!middle.exists(), "second oldest pruned");
+        assert!(newest.exists(), "newest kept");
+        assert!(kept.exists(), "just-written mosaic kept");
     }
 }

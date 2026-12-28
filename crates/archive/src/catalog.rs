@@ -34,6 +34,9 @@ const WARM_AT_ONCE: usize = 2;
 const AHEAD: u64 = 8;
 /// How long a playlist read ahead of a press stands in for the read its page makes on opening.
 const AHEAD_FRESH: Duration = Duration::from_secs(60);
+/// The most continuation pages [`CatalogSource::read_whole`] will follow before concluding the
+/// provider's listing does not end.
+const MAX_PLAYLIST_PAGES: usize = 10_000;
 
 #[async_trait]
 trait CatalogBackend: Send + Sync {
@@ -637,9 +640,21 @@ impl CatalogSource {
     async fn read_whole(&self, id: &ItemId, stamp: Option<Stamp>) -> Result<PlaylistDetail> {
         let started = playlist_pages::now();
         let mut detail = self.backend.playlist(id.as_str()).await?;
+        if detail.tracks.len() > music::answer::MOST_ENTRIES {
+            return Err(music::answer::endless());
+        }
         let mut next = detail.continuation.take();
+        let mut seen = HashSet::new();
+        let mut pages = 0usize;
         while let Some(link) = next {
+            if !seen.insert(link.clone()) || pages >= MAX_PLAYLIST_PAGES {
+                return Err(music::answer::endless());
+            }
+            pages += 1;
             let (tracks, after) = self.backend.playlist_continuation(&link).await?;
+            if detail.tracks.len().saturating_add(tracks.len()) > music::answer::MOST_ENTRIES {
+                return Err(music::answer::endless());
+            }
             detail.tracks.extend(tracks);
             next = after;
         }
@@ -1243,5 +1258,80 @@ mod tests {
         assert_eq!(api.called("album", "empty"), 1);
         assert_eq!(api.called("playlist", "empty"), 2);
         assert_eq!(api.called("genre", "empty"), 2);
+    }
+
+    #[tokio::test]
+    async fn whole_playlist_aborts_on_repeated_continuation_token() {
+        struct LoopingBackend;
+
+        #[async_trait]
+        impl CatalogBackend for LoopingBackend {
+            async fn artist(&self, _: &str) -> anyhow::Result<Artist> {
+                unreachable!()
+            }
+            async fn artist_profile(&self, _: &str) -> anyhow::Result<ArtistProfile> {
+                unreachable!()
+            }
+            async fn artist_images(
+                &self,
+                _: Vec<String>,
+            ) -> anyhow::Result<HashMap<String, String>> {
+                unreachable!()
+            }
+            async fn track(&self, _: &str) -> anyhow::Result<Track> {
+                unreachable!()
+            }
+            async fn album(&self, _: &str) -> anyhow::Result<AlbumDetail> {
+                unreachable!()
+            }
+            async fn playlist(&self, id: &str) -> anyhow::Result<PlaylistDetail> {
+                Ok(PlaylistDetail {
+                    playlist: Playlist {
+                        id: ItemId::provider(id),
+                        track_count: 10,
+                        ..Default::default()
+                    },
+                    tracks: vec![Track {
+                        id: Some(TrackId::from("t1")),
+                        ..Default::default()
+                    }],
+                    continuation: Some("page-2".to_owned()),
+                })
+            }
+            async fn playlist_continuation(
+                &self,
+                continuation: &str,
+            ) -> anyhow::Result<(Vec<Track>, Option<String>)> {
+                let next = match continuation {
+                    "page-2" => Some("page-3".to_owned()),
+                    _ => Some("page-2".to_owned()),
+                };
+                Ok((
+                    vec![Track {
+                        id: Some(TrackId::from("t2")),
+                        ..Default::default()
+                    }],
+                    next,
+                ))
+            }
+            async fn genre(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: mpsc::Sender<GenreDetail>,
+            ) -> anyhow::Result<GenreDetail> {
+                unreachable!()
+            }
+        }
+
+        let catalog = CatalogSource::test(Arc::new(LoopingBackend));
+        let error = catalog
+            .whole_playlist(&ItemId::provider("loop"))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("does not end"),
+            "unexpected error: {error:#}"
+        );
     }
 }

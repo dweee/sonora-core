@@ -13,7 +13,7 @@ use logic::history::{LOCAL_LIMIT, dedupe, merge_recent};
 use music::{ArtistRef, ItemId, Plays, Track, TrackId};
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use serde::Deserialize;
-use storage::Database;
+use storage::{Database, Pooled};
 
 use crate::covers::Covers;
 use crate::guard::attempt;
@@ -50,15 +50,16 @@ struct Store {
 }
 
 impl Store {
-    fn open(&self) -> Result<Connection> {
+    fn open(&self) -> Result<Pooled> {
         self.database
-            .open()
+            .pooled()
             .context("cannot open listening history")
     }
 
     fn save(&self, scope: &str, track: &Track, played_at: i64) -> Result<()> {
-        self.insert(&self.open()?, scope, track, played_at)?;
-        self.prune(scope)
+        let connection = self.open()?;
+        self.insert(&connection, scope, track, played_at)?;
+        Self::prune(&connection, scope)
     }
 
     /// Writes one play into the log, unless it holds that play already, and says whether it did.
@@ -139,14 +140,13 @@ impl Store {
         }
         transaction.commit().context("cannot keep plays")?;
         match kept {
-            true => self.prune(scope),
+            true => Self::prune(&connection, scope),
             false => Ok(()),
         }
     }
 
     /// Trims the account's log, and its removed plays, to the newest `LOCAL_LIMIT`.
-    fn prune(&self, scope: &str) -> Result<()> {
-        let connection = self.open()?;
+    fn prune(connection: &Connection, scope: &str) -> Result<()> {
         for table in ["plays", "forgotten_plays"] {
             connection
                 .execute(
@@ -254,7 +254,7 @@ impl Store {
         transaction.commit().context("cannot hand plays over")?;
         match moved {
             0 => Ok(()),
-            _ => self.prune(&scope),
+            _ => Self::prune(&connection, &scope),
         }
     }
 

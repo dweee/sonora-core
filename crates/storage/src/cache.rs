@@ -12,6 +12,7 @@ const SCHEMA: &str = "
         value TEXT NOT NULL,
         saved_at INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS snapshots_saved ON snapshots (saved_at DESC);
     CREATE TABLE IF NOT EXISTS local_files (
         path TEXT PRIMARY KEY,
         parent TEXT NOT NULL,
@@ -161,12 +162,48 @@ impl Cache {
     /// Drops every key under `prefix`, which is how a whole provider is forgotten at once.
     pub fn forget(&self, prefix: &str) -> Result<()> {
         let connection = self.open()?;
-        connection
-            .execute(
-                "DELETE FROM snapshots WHERE key LIKE ? || '%'",
-                params![prefix],
-            )
-            .context("cannot drop cached values")?;
+        match next_prefix(prefix) {
+            Some(upper) => connection
+                .prepare_cached("DELETE FROM snapshots WHERE key >= ?1 AND key < ?2")
+                .and_then(|mut statement| statement.execute(params![prefix, upper])),
+            None => connection
+                .prepare_cached("DELETE FROM snapshots WHERE key >= ?1")
+                .and_then(|mut statement| statement.execute(params![prefix])),
+        }
+        .context("cannot drop cached values")?;
+        Ok(())
+    }
+
+    /// Drops all but the `keep` most recently saved keys under `prefix`.
+    pub fn trim(&self, prefix: &str, keep: usize) -> Result<()> {
+        let connection = self.open()?;
+        match next_prefix(prefix) {
+            Some(upper) => connection
+                .prepare_cached(
+                    "DELETE FROM snapshots
+                     WHERE key >= ?1 AND key < ?2
+                       AND key NOT IN (
+                           SELECT key FROM snapshots
+                           WHERE key >= ?1 AND key < ?2
+                           ORDER BY saved_at DESC
+                           LIMIT ?3
+                       )",
+                )
+                .and_then(|mut statement| statement.execute(params![prefix, upper, keep as i64])),
+            None => connection
+                .prepare_cached(
+                    "DELETE FROM snapshots
+                     WHERE key >= ?1
+                       AND key NOT IN (
+                           SELECT key FROM snapshots
+                           WHERE key >= ?1
+                           ORDER BY saved_at DESC
+                           LIMIT ?2
+                       )",
+                )
+                .and_then(|mut statement| statement.execute(params![prefix, keep as i64])),
+        }
+        .context("cannot trim cached values")?;
         Ok(())
     }
 
@@ -250,4 +287,104 @@ fn migrate(connection: &Connection) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// The smallest UTF-8 string strictly greater than every string beginning with `prefix`, or `None`
+/// when no upper bound exists (empty prefix or all `char::MAX`).
+fn next_prefix(prefix: &str) -> Option<String> {
+    for (index, ch) in prefix.char_indices().rev() {
+        let next = match ch {
+            '\u{D7FF}' => Some('\u{E000}'),
+            char::MAX => None,
+            _ => char::from_u32(u32::from(ch) + 1),
+        };
+        if let Some(next) = next {
+            let mut upper = String::with_capacity(index + next.len_utf8());
+            upper.push_str(&prefix[..index]);
+            upper.push(next);
+            return Some(upper);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{create_dir_all, remove_dir_all};
+
+    use super::*;
+
+    fn temp_cache(tag: &str) -> (PathBuf, Cache) {
+        let folder =
+            std::env::temp_dir().join(format!("sonora-cache-{tag}-{}", std::process::id()));
+        create_dir_all(&folder).unwrap();
+        let cache = Cache::at(folder.join("cache.sqlite"));
+        (folder, cache)
+    }
+
+    #[test]
+    fn forget_uses_exact_prefix_range_without_like_wildcards() {
+        let (folder, cache) = temp_cache("forget");
+        for (key, value) in [
+            ("a_b/one", "1"),
+            ("a_b/two", "2"),
+            ("axb/one", "3"),
+            ("a%b/one", "4"),
+            ("a_b0", "5"),
+        ] {
+            cache.write(key, value, 1).unwrap();
+        }
+        cache.forget("a_b/").unwrap();
+        assert_eq!(cache.read("a_b/one", str::to_owned).unwrap(), None);
+        assert_eq!(cache.read("a_b/two", str::to_owned).unwrap(), None);
+        assert_eq!(
+            cache.read("axb/one", str::to_owned).unwrap().as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            cache.read("a%b/one", str::to_owned).unwrap().as_deref(),
+            Some("4")
+        );
+        assert_eq!(
+            cache.read("a_b0", str::to_owned).unwrap().as_deref(),
+            Some("5")
+        );
+
+        assert_eq!(next_prefix(""), None);
+        assert_eq!(next_prefix("\u{10FFFF}"), None);
+        assert_eq!(next_prefix("a\u{10FFFF}").as_deref(), Some("b"));
+        assert_eq!(next_prefix("\u{D7FF}").as_deref(), Some("\u{E000}"));
+        remove_dir_all(folder).ok();
+    }
+
+    #[test]
+    fn trim_drops_oldest_entries_only_within_its_prefix() {
+        let (folder, cache) = temp_cache("trim");
+        cache.write("keep/library", "lib", 1).unwrap();
+        cache.write("pages/a", "a", 10).unwrap();
+        cache.write("pages/b", "b", 30).unwrap();
+        cache.write("pages/c", "c", 20).unwrap();
+        cache.write("pages/d", "d", 40).unwrap();
+
+        cache.trim("pages/", 2).unwrap();
+
+        assert_eq!(
+            cache
+                .read("keep/library", str::to_owned)
+                .unwrap()
+                .as_deref(),
+            Some("lib")
+        );
+        assert_eq!(cache.read("pages/a", str::to_owned).unwrap(), None);
+        assert_eq!(cache.read("pages/c", str::to_owned).unwrap(), None);
+        assert_eq!(
+            cache.read("pages/b", str::to_owned).unwrap().as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            cache.read("pages/d", str::to_owned).unwrap().as_deref(),
+            Some("d")
+        );
+        remove_dir_all(folder).ok();
+    }
 }
