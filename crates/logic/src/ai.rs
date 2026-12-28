@@ -14,6 +14,10 @@ const LOOKAHEAD: usize = 100;
 /// How long the service may take to say which songs are made by AI. A station waits for the
 /// answer before it starts, so a stalled lookup gives up and the music plays unfiltered.
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most verdicts cached across a session before the oldest entries are evicted.
+const MAX_VERDICTS: usize = 10_000;
+/// How many newest verdicts stay after trimming past [`MAX_VERDICTS`], so trimming is amortised.
+const KEEP_VERDICTS: usize = 9_000;
 
 /// A song asked about, with what the services judge it by beside its id. A copy restored
 /// from an older saved queue may lack its date or its AI flag, so a fresh copy that has them is
@@ -61,9 +65,13 @@ pub async fn drop_marked(marks: Option<Arc<dyn AiMarks>>, tracks: &mut Vec<Track
     }
 }
 
-/// What the services answered for each song asked about, true when it is made by AI.
+/// What the services answered for each song asked about, true when it is made by AI, bounded so
+/// long sessions do not grow without limit.
 #[derive(Default)]
-pub struct Verdicts(HashMap<Asked, bool>);
+pub struct Verdicts {
+    entries: HashMap<Asked, (bool, u64)>,
+    next_seq: u64,
+}
 
 /// A coming song: the account it belongs to, its place in the queue by identity and the track.
 pub type Coming<'a> = (&'a str, &'a str, &'a Track);
@@ -97,7 +105,7 @@ impl Verdicts {
                 continue;
             };
             let key = Asked::of(owner, track, id);
-            match self.0.get(&key) {
+            match self.entries.get(&key).map(|&(marked, _)| marked) {
                 Some(true) => sifted.known.push(uid.to_owned()),
                 Some(false) => {}
                 None => sifted.ask(key, track),
@@ -108,19 +116,41 @@ impl Verdicts {
 
     /// Takes in the answer to `question`, of which `made_by_ai` are the marked ones.
     pub fn settle(&mut self, question: Question, made_by_ai: &[TrackId]) {
+        let marked: HashSet<&TrackId> = made_by_ai.iter().collect();
         for key in question.asked {
-            let marked = made_by_ai.contains(&key.id);
-            self.0.insert(key, marked);
+            let is_ai = marked.contains(&key.id);
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.entries.insert(key, (is_ai, seq));
+        }
+        if self.entries.len() > MAX_VERDICTS {
+            self.trim(KEEP_VERDICTS);
         }
     }
 
     /// Drops what is known about the songs of the account `owner`.
     pub fn forget(&mut self, owner: &str) {
-        self.0.retain(|key, _| key.owner != owner);
+        self.entries.retain(|key, _| key.owner != owner);
     }
 
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.entries.clear();
+    }
+
+    /// Keeps only the `keep` most recently settled verdicts.
+    fn trim(&mut self, keep: usize) {
+        if self.entries.len() <= keep {
+            return;
+        }
+        if keep == 0 {
+            self.entries.clear();
+            return;
+        }
+        let drop_count = self.entries.len() - keep;
+        let mut seqs: Vec<u64> = self.entries.values().map(|&(_, seq)| seq).collect();
+        let (_, cutoff, _) = seqs.select_nth_unstable(drop_count - 1);
+        let cutoff = *cutoff;
+        self.entries.retain(|_, &mut (_, seq)| seq > cutoff);
     }
 }
 
@@ -176,5 +206,42 @@ mod tests {
 
         verdicts.forget("one");
         assert!(verdicts.sift(coming.into_iter()).known.is_empty());
+    }
+
+    #[test]
+    fn verdicts_evict_oldest_entries_past_cap() {
+        let mut verdicts = Verdicts::default();
+        for index in 0..=super::MAX_VERDICTS {
+            let id = TrackId::from(index.to_string());
+            let song = Track {
+                id: Some(id.clone()),
+                ..Default::default()
+            };
+            let mut asked = verdicts
+                .sift(std::iter::once(("one", "uid", &song)))
+                .unknown;
+            verdicts.settle(asked.remove(0), &[id]);
+        }
+        assert_eq!(verdicts.entries.len(), super::KEEP_VERDICTS);
+        let oldest = Track {
+            id: Some(TrackId::from("0")),
+            ..Default::default()
+        };
+        let newest = Track {
+            id: Some(TrackId::from(super::MAX_VERDICTS.to_string())),
+            ..Default::default()
+        };
+        assert!(
+            verdicts
+                .sift(std::iter::once(("one", "u0", &oldest)))
+                .known
+                .is_empty(),
+            "oldest verdict was evicted"
+        );
+        assert_eq!(
+            verdicts.sift(std::iter::once(("one", "un", &newest))).known,
+            ["un"],
+            "newest verdict was kept"
+        );
     }
 }

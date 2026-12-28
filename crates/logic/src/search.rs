@@ -374,13 +374,24 @@ pub fn rank(
     portraits: &HashMap<String, String>,
     asked: &str,
 ) -> Vec<Hit> {
+    let has_library = library.iter().any(|shelf| !shelf.is_empty());
+    let kept_ids: HashSet<&TrackId> =
+        match !catalog.tracks.is_empty() && catalog.mixed.is_none() && has_library {
+            true => library
+                .iter()
+                .copied()
+                .flatten()
+                .filter_map(|track| track.id.as_ref())
+                .collect(),
+            false => HashSet::new(),
+        };
     rank_kept(
         SearchRows {
             tracks: library,
             albums,
             playlists,
         },
-        &|id| kept(library, id),
+        &|id| kept_ids.contains(id),
         stations,
         catalog,
         portraits,
@@ -671,17 +682,17 @@ fn albums_of(
         if !seen.is_empty() && seen.contains(row.id) {
             continue;
         }
+        let fields = [(TITLE, row.name), (ARTIST, row.artists)];
+        let Some(score) = favored(fit(&fields, query, folded), row.rank).max(inherited(row.rank))
+        else {
+            continue;
+        };
         // and so does one of the same name by the same artists, which a track's album is
         // whatever id it points at it by
         let name = (row.name.to_lowercase(), row.artists.to_lowercase());
         if row.guessed && named.contains(&name) {
             continue;
         }
-        let fields = [(TITLE, row.name), (ARTIST, row.artists)];
-        let Some(score) = favored(fit(&fields, query, folded), row.rank).max(inherited(row.rank))
-        else {
-            continue;
-        };
         seen.insert(row.id);
         named.insert(name);
 
@@ -1039,16 +1050,6 @@ pub fn salvaged<T>(found: Result<Vec<T>>, kept: Vec<T>, trouble: &mut Vec<String
             kept
         }
     }
-}
-
-/// Whether the library holds the song `id`. Only the provider's few answers are checked, so a
-/// scan costs less than hashing every id the library holds when there is no index to ask.
-fn kept(library: &[&[Track]], id: &TrackId) -> bool {
-    library
-        .iter()
-        .copied()
-        .flatten()
-        .any(|kept| kept.id.as_ref() == Some(id))
 }
 
 /// How well a trimmed, lowercased `value` fits `term`. Every closer fit also contains the term,
