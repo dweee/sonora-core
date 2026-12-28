@@ -21,13 +21,16 @@ pub fn endless() -> anyhow::Error {
     anyhow::anyhow!("the server's listing does not end")
 }
 
-/// The readers to use in place of `json` and `text`, which take whatever a server sends.
+/// The readers to use in place of `json`, `text` and `bytes`, which take whatever a server sends.
 pub trait Bounded {
     /// Reads the body as json.
     fn json_within<T: DeserializeOwned>(self) -> impl Future<Output = Result<T>> + Send;
 
     /// Reads the body as text, with anything that is not UTF-8 replaced.
     fn text_within(self) -> impl Future<Output = Result<String>> + Send;
+
+    /// Reads the body as raw bytes.
+    fn bytes_within(self) -> impl Future<Output = Result<Vec<u8>>> + Send;
 }
 
 impl Bounded for Response {
@@ -40,14 +43,18 @@ impl Bounded for Response {
         let body = within(self, LARGEST).await?;
         Ok(String::from_utf8_lossy(&body).into_owned())
     }
+
+    async fn bytes_within(self) -> Result<Vec<u8>> {
+        within(self, LARGEST).await
+    }
 }
 
 /// The body of `answer` when it takes at most `most` bytes, whatever length it announces. A connection
 /// lost on the way is a `reqwest::Error` at the root of the error, without the address.
-pub(crate) async fn within(mut answer: Response, most: usize) -> Result<Vec<u8>> {
+pub async fn within(mut answer: Response, most: usize) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     while let Some(chunk) = answer.chunk().await.map_err(reqwest::Error::without_url)? {
-        if body.len() + chunk.len() > most {
+        if body.len().saturating_add(chunk.len()) > most {
             bail!("the answer is too large");
         }
         body.extend_from_slice(&chunk);

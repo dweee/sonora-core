@@ -1,7 +1,7 @@
 //! Fetches the pictures Sonora draws. An address can come from a stranger in a session or from a
 //! server's answer, so a request reaches the local network only on a server the listener signed in to.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
@@ -27,6 +27,12 @@ const LARGEST: usize = 32 * 1024 * 1024;
 const LARGEST_SENT: usize = 8 * 1024 * 1024;
 /// How long the bytes of one picture may take to arrive.
 const PATIENCE: Duration = Duration::from_secs(5 * 60);
+/// How long opening a connection may take before giving up.
+const CONNECT: Duration = Duration::from_secs(10);
+/// How long a response may go without a byte before the server counts as gone.
+const STALL: Duration = Duration::from_secs(30);
+/// The most foreign hosts remembered as distrusted before the oldest one is forgotten.
+const MAX_DISTRUSTED: usize = 4_096;
 /// The variables reqwest reads a proxy from.
 const PROXY_VARIABLES: [&str; 6] = [
     "HTTP_PROXY",
@@ -39,8 +45,8 @@ const PROXY_VARIABLES: [&str; 6] = [
 
 /// The origins of the servers the listener signed in to.
 static SERVERS: RwLock<Vec<String>> = RwLock::new(Vec::new());
-/// The hosts of the pictures somebody else picked.
-static DISTRUSTED: LazyLock<RwLock<HashSet<String>>> = LazyLock::new(RwLock::default);
+/// The hosts of the pictures somebody else picked, capped at [`MAX_DISTRUSTED`].
+static DISTRUSTED: LazyLock<RwLock<Distrusted>> = LazyLock::new(RwLock::default);
 /// The hosts of the proxies the environment names, in lower case.
 static PROXIES: LazyLock<Vec<String>> = LazyLock::new(|| {
     PROXY_VARIABLES
@@ -53,6 +59,8 @@ static PROXIES: LazyLock<Vec<String>> = LazyLock::new(|| {
 /// default client would follow redirects unchecked.
 static OPEN: LazyLock<Option<Client>> = LazyLock::new(|| {
     tls::preconfigure(Client::builder())
+        .connect_timeout(CONNECT)
+        .read_timeout(STALL)
         .redirect(Policy::none())
         .build()
         .inspect_err(|error| log::error!("picture: cannot build the client: {error}"))
@@ -62,12 +70,39 @@ static OPEN: LazyLock<Option<Client>> = LazyLock::new(|| {
 /// resolver would connect anywhere.
 static GUARDED: LazyLock<Option<Client>> = LazyLock::new(|| {
     tls::preconfigure(Client::builder())
+        .connect_timeout(CONNECT)
+        .read_timeout(STALL)
         .redirect(Policy::none())
         .dns_resolver(Arc::new(PublicOnly))
         .build()
         .inspect_err(|error| log::error!("picture: cannot build the client: {error}"))
         .ok()
 });
+
+/// Bounded set of distrusted hosts, evicting the oldest entry once [`MAX_DISTRUSTED`] is reached.
+#[derive(Default)]
+struct Distrusted {
+    hosts: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl Distrusted {
+    fn contains(&self, host: &str) -> bool {
+        self.hosts.contains(host)
+    }
+
+    fn insert(&mut self, host: String) {
+        if !self.hosts.insert(host.clone()) {
+            return;
+        }
+        self.order.push_back(host);
+        while self.hosts.len() > MAX_DISTRUSTED {
+            if let Some(oldest) = self.order.pop_front() {
+                self.hosts.remove(&oldest);
+            }
+        }
+    }
+}
 
 /// Resolves a name to its public addresses alone. The connection goes to exactly what was checked,
 /// so a name that answers differently the second time gains nothing.

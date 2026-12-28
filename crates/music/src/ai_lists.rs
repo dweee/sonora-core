@@ -17,9 +17,9 @@ const SOUL_OVER_AI: &str = "https://raw.githubusercontent.com/xoundbyte/soul-ove
 /// (https://github.com/Override92/AiSList) under CC BY-NC 4.0.
 const AISLIST: &str =
     "https://raw.githubusercontent.com/Override92/AiSList/main/AiSList/aislist_blocklist.txt";
-/// The most of AiSList read. It passed 1 MB in November 2026, and the limit leaves room for it to
-/// grow while bounding what a broken mirror can make the app hold.
-const AISLIST_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// The most of a community list read. AiSList passed 1 MB in November 2026, and the limit leaves
+/// room for either list to grow while bounding what a broken mirror can make the app hold.
+const LIST_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// How long a list may take to arrive. A station waits for the marks before it starts, so a
 /// stalled download fails instead of holding the music back.
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -75,17 +75,19 @@ impl AiSList {
 /// The ids Soul Over AI lists for `service`. An entry the list took back is left out, and so is
 /// an artist who says AI touched only the mastering, the mixing or the lyrics of their songs.
 pub async fn soul_over_ai(http: &reqwest::Client, service: Listed) -> Result<HashSet<String>> {
-    let list: Value = http
+    let response = http
         .get(SOUL_OVER_AI)
         .timeout(TIMEOUT)
         .send()
         .await
         .context("cannot reach the list of ai artists")?
         .error_for_status()
-        .context("the list of ai artists is not there")?
-        .json()
+        .context("the list of ai artists is not there")?;
+    let body = crate::answer::within(response, LIST_MAX_BYTES)
         .await
-        .context("the list of ai artists is not json")?;
+        .context("cannot read the list of ai artists")?;
+    let list: Value =
+        serde_json::from_slice(&body).context("the list of ai artists is not json")?;
     Ok(list
         .as_array()
         .into_iter()
@@ -114,7 +116,7 @@ fn finishing_only(artist: &Value) -> bool {
             .all(|part| matches!(*part, "mastering" | "mixing" | "lyrics"))
 }
 
-/// AiSList as it stands today. A list larger than [`AISLIST_MAX_BYTES`] or with no entries at
+/// AiSList as it stands today. A list larger than [`LIST_MAX_BYTES`] or with no entries at
 /// all is refused, so a broken download never stands in for the list.
 pub async fn aislist(http: &reqwest::Client) -> Result<AiSList> {
     let mut response = http
@@ -127,14 +129,14 @@ pub async fn aislist(http: &reqwest::Client) -> Result<AiSList> {
         .context("aislist is not there")?;
     if response
         .content_length()
-        .is_some_and(|length| length > AISLIST_MAX_BYTES as u64)
+        .is_some_and(|length| length > LIST_MAX_BYTES as u64)
     {
-        bail!("aislist is larger than {AISLIST_MAX_BYTES} bytes");
+        bail!("aislist is larger than {LIST_MAX_BYTES} bytes");
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.context("cannot read aislist")? {
-        if body.len() + chunk.len() > AISLIST_MAX_BYTES {
-            bail!("aislist is larger than {AISLIST_MAX_BYTES} bytes");
+        if body.len() + chunk.len() > LIST_MAX_BYTES {
+            bail!("aislist is larger than {LIST_MAX_BYTES} bytes");
         }
         body.extend_from_slice(&chunk);
     }
